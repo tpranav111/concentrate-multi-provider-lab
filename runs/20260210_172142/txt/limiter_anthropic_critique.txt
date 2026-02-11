@@ -1,0 +1,51 @@
+# Design Critique and Improvements
+
+## Critical Risks
+
+### 1. Atomicity Gap Across Two Keys The design requires consuming from two buckets atomically, but
+Redis Lua scripts operating on multiple keys can only be atomic if keys hash to the same slot
+(cluster mode) or you use single-node Redis.
+
+- Risk: In Redis Cluster, keys `rl:{tenant_id}:{user_id}` and `rl:{tenant_id}:global` may land on
+  different shards, breaking atomicity.
+- Impact: Race conditions where user bucket decrements but global fails, or vice versa.
+
+Proposed fix:
+
+```
+-- Use hash tags to force same slot
+user_key:   rl:{tenant_id}:{user_id}:{key?} global_key: rl:{tenant_id}:global:{key?}
+-- Both contain {tenant_id}, so same slot in Redis Cluster
+``` This works but concentrates all traffic for a tenant on one shard, limiting horizontal scaling
+for large tenants.
+
+Alternative: Accept eventual consistency for global bucket (decrement optimistically, reconcile
+async). Document the tradeoff.
+
+### 2. Single Point of Failure / Latency Centralized store means every request hits Redis. At 10k
+rps/tenant with many tenants, this becomes a bottleneck.
+
+- Risk: Redis latency spikes (network, GC, persistence) directly impact request latency.
+- Risk: Redis failure = all requests denied or allowed (fail-open vs fail-closed decision needed).
+
+Proposed fix:
+
+- Implement local token leasing (mentioned but not detailed):
+
+``` Local instance requests lease of N tokens from central store Serves requests locally until lease
+exhausted or TTL expires Lease size: min(burst * 0.1, rate_per_sec * lease_duration_sec) Lease TTL:
+1-5 seconds (tunable) ```
+- Define failure mode explicitly in config: `on_store_failure: allow | deny |
+  allow_with_shadow_count`
+
+### 3. Clock Skew Handling Incomplete "Monotonic time: last_refill_ms only moves forward" is stated
+but not enforced in the design.
+
+- Risk: If `now_ms` is client-provided and drifts backward, tokens could be incorrectly calculated.
+- Risk: Server clock drift across instances causes inconsistent refill calculations.
+
+Proposed fix:
+
+```lua
+-- In Lua script
+local now = tonumber(ARGV[1]) local last = tonumber(redis.call('HGET', key, 'last_refill

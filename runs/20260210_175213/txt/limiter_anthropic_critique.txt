@@ -1,0 +1,46 @@
+# Design Critique
+
+## Critical Risks
+
+### 1. Clock Skew in Distributed Environment
+- The design passes `now=epochMillis` from the caller, but different service instances may have
+  skewed clocks
+- Risk: User could retry from a different instance with an earlier timestamp, causing incorrect
+  refill calculations
+- Impact: `lastRefillMs only moves forward` invariant can be violated if enforcement is client-side
+
+Fix: Use Redis `TIME` command within Lua script instead of client-provided timestamp, or add server-
+side validation that rejects timestamps more than N ms in the past.
+
+### 2. Incomplete Lua Pseudocode - Rollback Logic Missing
+- The pseudocode is truncated, but the described "safe rollback" mechanism is architecturally
+  problematic
+- In Redis Lua, you cannot partially execute and rollback; the script is atomic but if you read-
+  modify-write both buckets, failure modes need explicit handling
+- Risk: If the script checks bucket A, consumes, then checks bucket B and fails, the "rollback" adds
+  tokens back to A, but this is not a true rollback under concurrent execution
+
+Fix: Check both buckets first, then consume from both only if both pass:
+
+``` userTokens = refill_and_get(userKey) tenantTokens = refill_and_get(tenantKey) if userTokens >=
+cost AND tenantTokens >= cost then deduct(userKey, cost) deduct(tenantKey, cost) return allowed else
+return denied with retryAfterMs end ```
+
+### 3. Tenant Bucket Hotspot
+- `rl:{tenantId}:g` is a single key for all users in a tenant
+- At 10k req/min (166 req/sec), this key becomes a contention point
+- Redis single-key operations serialize; Lua scripts block other scripts
+
+Fix options:
+
+- Shard tenant bucket across N sub-buckets: `rl:{tenantId}:g:{hash(userId) % N}` with each holding
+  `maxTokens/N`
+- Accept eventual consistency for tenant-level limit using local counters with periodic sync
+- Use Redis Cluster with hash tags carefully to co-locate user and tenant keys
+
+### 4. Missing Burst Configuration for Tenant Bucket
+- `RateSpec` mentions burst for token bucket, but the design doesn't clarify if tenant bucket should
+  have different burst vs sustained rate
+- A tenant with 100 users could legitimately burst to 10k in first second, starving later requests
+
+Fix: Add separate `burstTokens` and `sustain

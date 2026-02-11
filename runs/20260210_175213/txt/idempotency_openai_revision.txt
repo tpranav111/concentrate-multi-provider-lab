@@ -1,0 +1,102 @@
+# Revised Final Design: Idempotent Payment Create
+
+## Goals
+
+- Exactly-once effect per (merchant_id, endpoint, idem_key) at both:
+
+- Our API layer (consistent response replay)
+- PSP layer (no duplicate charges even if our DB commit fails)
+- Safe under concurrency, crashes, and retries
+- Clear retry semantics for failures
+
+---
+
+## Data Model
+
+### Table: idempotency_keys
+- Purpose: Track request fingerprint + processing state + cached response
+
+Columns (suggested):
+
+- merchant_id (PK part)
+- endpoint (PK part) (e.g., "POST /payments")
+- idem_key (PK part)
+- request_hash (sha256 of canonical request payload + relevant headers)
+
+- status (enum):
+
+- IN_PROGRESS
+- SUCCEEDED
+- FAILED_RETRYABLE
+- FAILED_NONRETRYABLE
+- processing_started_at (timestamp)
+- updated_at (timestamp)
+- psp_idempotency_key (string) (stored for debugging/auditing; derived deterministically)
+- payment_id (nullable) (internal payment record id)
+- response_code (int, nullable)
+- response_body (jsonb, nullable)
+- error_code (string, nullable)
+- error_message (string, nullable)
+
+Indexes/constraints:
+
+- Primary key: (merchant_id, endpoint, idem_key)
+- Optional index for stuck scans: (status, processing_started_at)
+
+### Table: payments
+- Purpose: Business record of the payment attempt/result
+- Contains: merchant_id, amount, currency, customer refs, psp_charge_id, status, etc.
+- Unique constraint recommended: (merchant_id, psp_charge_id) to prevent double-ingest
+
+---
+
+## Deterministic PSP Idempotency Key (Critical)
+
+Derive before any DB write so PSP dedup works even if our DB transaction fails:
+
+- psp_idempotency_key = base64url(HMAC_SHA256(psp_secret, merchant_id + "|" + endpoint + "|" +
+  idem_key))
+
+Notes:
+
+- Use a PSP-specific secret (rotateable).
+- Keep length within PSP limits (truncate safely if needed, e.g., first 32 chars of hex digest).
+
+---
+
+## Request Fingerprinting
+
+- Compute request_hash from a canonical representation of the request:
+
+- Include all fields that affect the charge (amount, currency, payment_method token, capture flag,
+  etc.)
+- Exclude non-semantic fields (timestamps, request_id)
+
+- Store request_hash in idempotency_keys and enforce:
+
+- Same idem_key must match same request_hash
+- Mismatch => 409 Conflict (idempotency key reuse attack / client bug)
+
+---
+
+## API Flow: POST /payments
+
+### Step 0: Precompute
+- request_hash = SHA256(canonical_request)
+- psp_idempotency_key = HMAC-derived (as above)
+
+### Step 1: Atomically create or fetch idempotency row (no check-then-insert)
+
+Use a single statement to avoid races:
+
+```sql INSERT INTO idempotency_keys ( merchant_id, endpoint, idem_key, request_hash, status,
+processing_started_at, updated_at, psp_idempotency_key ) VALUES ($1, $2, $3, $4, 'IN_PROGRESS',
+NOW(), NOW(), $5) ON CONFLICT (merchant_id, endpoint, idem_key) DO NOTHING RETURNING merchant_id,
+endpoint, idem_key, request_hash, status, processing_started_at, response_code, response_body,
+psp_idempotency_key; ```
+
+- If INSERT returned a row: we are the owner for this attempt; continue.
+- If no row returned: SELECT the existing row and proceed based on its state.
+
+### Step 2: Load existing row when INSERT didn’t win ```sql SELECT merchant_id, endpoint, idem_key,
+request_hash, status, processing_started_at,

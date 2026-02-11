@@ -1,0 +1,52 @@
+# Design Critique: Idempotent Payment System
+
+## Critical Risks
+
+### 1. Race condition in idempotency key acquisition
+- The design mentions `locked_at` but doesn't specify the locking mechanism
+- Two concurrent requests with the same key could both read "no existing key" and proceed to insert
+- Fix: Use `INSERT ... ON CONFLICT DO NOTHING RETURNING id` or `SELECT FOR UPDATE SKIP LOCKED`
+  pattern
+- The unique constraint alone is insufficient because you need to distinguish between "I won the
+  insert" vs "someone else won"
+
+### 2. Incomplete request flow documentation
+- Section 0 cuts off at "Purpose:" - the actual flow logic is missing
+- Without explicit state transitions, implementers will make inconsistent choices
+
+### 3. IN_PROGRESS state recovery is underspecified
+- What happens when a request crashes after setting IN_PROGRESS but before COMPLETED/FAILED?
+- `locked_at` exists but no timeout/recovery mechanism is documented
+- Risk: Orphaned IN_PROGRESS records permanently block that idempotency key
+- Fix: Define a lock timeout (e.g., 30s), allow subsequent requests to claim stale locks
+
+### 4. Provider idempotency key generation strategy missing
+- `provider_idempotency_key` is nullable with no generation rule
+- If you retry to the provider with a different key, you get double charges
+- Fix: Deterministically derive from `idempotency_keys.id` or `(merchant_id, idempotency_key)` hash
+
+### 5. Outbox pattern is incomplete for exactly-once provider calls
+- Outbox exists but relationship to the main flow is unclear
+- If you call the provider synchronously AND use outbox, you need to clarify which path applies when
+- If provider call fails mid-flight, how does outbox retry without the response?
+
+## Missing Edge Cases
+
+### Request equivalence
+
+- `request_hash` uses SHA256 of canonical JSON, but:
+
+- JSON key ordering sensitivity not specified
+- Floating point representation for amounts (use string/decimal)
+- What about optional fields that are omitted vs explicitly null?
+- Metadata ordering if it's a map
+
+### TTL and state interactions
+- What if a key expires while status is IN_PROGRESS?
+- What if cleanup deletes an idempotency_keys row but the payment exists?
+- The `payments.idempotency_key_id` FK would break or become orphaned
+
+### Partial provider success
+- Provider returns success but your DB commit fails
+- You now have a charge at the provider but no local record
+- Next retry: provider

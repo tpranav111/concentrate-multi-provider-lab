@@ -1,0 +1,9 @@
+• Redis Lua script enforces atomic rate limiting using server-side time, no client timestamps needed
+• Two-tier limits: per-user bucket and sharded per-tenant bucket (N shards reduce hotspot
+  contention)
+• Token buckets support configurable burst capacity separate from sustained rate for flexible
+  traffic patterns
+• Single atomic operation checks both buckets, deducts if allowed, or returns retry-after without
+  deduction
+• Tenant sharding uses deterministic hash(userId)%N, trading perfect fairness for ~N× reduced
+  contention

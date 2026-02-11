@@ -1,0 +1,72 @@
+Goals
+- Allow clients to safely retry payment requests without creating multiple charges.
+- Provide exactly-once effect for “create payment” from the client’s perspective, despite network
+  timeouts and retries.
+- Prevent double-charges even under concurrency, crashes, and partial failures.
+
+API contract
+- Client must send an Idempotency-Key header (opaque string, unique per intended payment).
+- Key scope: per merchant/account + endpoint (e.g., POST /payments).
+- Optional: Idempotency-Key-TTL or server-defined TTL (e.g., 24–72h).
+
+- Server returns:
+
+- Same response body/status for the same key (within TTL) if the request is “equivalent”.
+- 409 Conflict (or 422) if the same key is reused with different request parameters.
+
+Data model (relational example) 1) idempotency_keys
+- id (uuid, pk)
+- merchant_id (uuid, not null)
+- idempotency_key (varchar, not null)
+- endpoint (varchar, not null)  // e.g. "POST /payments"
+- request_hash (char(64), not null)  // sha256 of canonical request payload + relevant headers
+- status (enum: IN_PROGRESS, COMPLETED, FAILED)
+- locked_at (timestamp)
+- expires_at (timestamp, indexed)
+- response_code (int, nullable)
+- response_headers (jsonb, nullable)  // optional
+- response_body (jsonb, nullable)
+- payment_id (uuid, nullable)  // link to created payment
+- error_code (varchar, nullable)
+- created_at, updated_at
+
+Constraints / indexes
+- Unique(merchant_id, endpoint, idempotency_key)
+- Index(expires_at) for cleanup
+- Optional partial index on status=IN_PROGRESS for monitoring
+
+2) payments
+- id (uuid, pk)
+- merchant_id (uuid, not null)
+- idempotency_key_id (uuid, nullable, fk -> idempotency_keys.id)  // optional but useful
+- amount (numeric, not null)
+- currency (char(3), not null)
+- customer_id (uuid, nullable)
+- payment_method_id (uuid, not null)
+- status (enum: CREATED, AUTHORIZED, CAPTURED, FAILED, CANCELED)
+- provider (varchar, not null)
+- provider_payment_id (varchar, nullable)  // unique per provider
+- provider_idempotency_key (varchar, nullable)  // what you send to provider
+- created_at, updated_at
+
+Constraints / indexes
+- Unique(provider, provider_payment_id) when provider_payment_id is present
+- Optional: Unique(merchant_id, idempotency_key_id) to enforce 1 payment per idempotency record
+
+3) outbox_events (recommended for async provider calls / webhooks)
+- id (uuid pk)
+- aggregate_type (e.g., "payment")
+- aggregate_id (payment.id)
+- type (e.g., "PAYMENT_CREATE_REQUESTED")
+- payload (jsonb)
+- status (PENDING, SENT, FAILED)
+- created_at, updated_at
+
+Request flow (POST /payments) 0) Canonicalize and hash request
+
+- Build request_hash from:
+
+- amount, currency, payment_method_id, customer_id, capture_mode, metadata (canonical JSON)
+- merchant_id and endpoint are already part of uniqueness scope
+
+- Purpose:

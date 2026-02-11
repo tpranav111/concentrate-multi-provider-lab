@@ -1,0 +1,120 @@
+# Final Revised Design: Idempotent Payment System
+
+## 0. Goals and invariants
+
+- Exactly-once effect for a given (merchant_id, idempotency_key) at our API boundary:
+
+- Same key + equivalent request => same response (or eventual same response)
+- Same key + different request => 409 Conflict (Idempotency-Key reuse)
+
+- At-most-once charge at the provider:
+
+- All provider attempts for a given payment use the same provider_idempotency_key
+
+- Crash-safe recovery:
+
+- IN_PROGRESS cannot block forever; stale locks can be reclaimed
+- Clear, implementable flow with explicit state transitions
+
+Non-goals:
+
+- Global exactly-once across all failures without provider support. We rely on provider idempotency
+  + reconciliation.
+
+## 1. Data model
+
+### 1.1 idempotency_keys
+
+Columns:
+
+- id (pk)
+- merchant_id (fk)
+- idempotency_key (string)
+- request_hash (char(64))  // SHA-256 of canonical request
+- status (enum): IN_PROGRESS, COMPLETED, FAILED
+- locked_by (uuid)         // request/worker token
+- locked_at (timestamptz)
+- response_code (int)      // HTTP status for replay
+- response_body (jsonb)    // canonical response payload
+- payment_id (fk nullable) // set when payment row exists
+- created_at, updated_at
+- expires_at (timestamptz) // TTL for completed/failed records only (see rules)
+
+Constraints / indexes:
+
+- unique (merchant_id, idempotency_key)
+- index (merchant_id, status, locked_at)
+- index (expires_at)
+
+### 1.2 payments
+
+Columns:
+
+- id (pk)
+- merchant_id
+- amount_decimal (numeric(18,2))  // no floats
+- currency (char(3))
+- status (enum): CREATED, PROVIDER_PENDING, SUCCEEDED, FAILED
+- provider (enum/string)
+- provider_payment_id (string nullable)
+- provider_idempotency_key (string not null)
+- idempotency_key_id (fk not null) // points to idempotency_keys.id
+- created_at, updated_at
+
+Constraints / indexes:
+
+- unique (provider, provider_idempotency_key)  // protects against duplicates if we ever re-send
+- unique (merchant_id, idempotency_key_id)     // 1 payment per idempotency record
+
+### 1.3 outbox_events
+
+Columns:
+
+- id (pk)
+- aggregate_type = 'payment'
+- aggregate_id = payments.id
+- event_type = 'CAPTURE' | 'AUTHORIZE' | etc
+- payload (jsonb)
+- status: PENDING, PROCESSING, SENT, DEAD
+- attempts (int)
+- next_attempt_at (timestamptz)
+- locked_by, locked_at
+- created_at, updated_at
+
+Constraints / indexes:
+
+- index (status, next_attempt_at)
+- index (locked_at)
+
+## 2. Canonical request hashing (request equivalence)
+
+We compute request_hash from a canonical form to avoid false mismatches.
+
+Rules:
+
+- Parse JSON into a typed internal struct (not raw JSON).
+
+- Normalize:
+
+- Object keys sorted lexicographically on serialization
+
+- Omitted vs null:
+
+- Treat omitted and explicit null as equivalent only for fields defined as optional-nullable;
+  otherwise they differ
+
+- Metadata/map fields:
+
+- Keys sorted; values normalized recursively
+
+- Amount:
+
+- Use decimal string input; store as numeric; canonical serialize with fixed scale (e.g., 2) and no
+  scientific notation
+
+- Arrays:
+
+- Preserve order (arrays are order-sensitive)
+- Serialize canonical struct to UTF-8 JSON (stable serializer) and SHA-256.
+
+If request_hash differs for same (merchant_id,

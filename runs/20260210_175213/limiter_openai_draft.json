@@ -1,0 +1,66 @@
+{
+  "payload": {
+    "model": "openai/gpt-5.2",
+    "input": [
+      {
+        "role": "system",
+        "content": "You are a senior backend engineer. Be concise, structured, and practical. Use bullet points where appropriate. Do not use bold markdown."
+      },
+      {
+        "role": "user",
+        "content": "Design a multi-tenant rate limiter that enforces both per-user and global limits. Provide an API, data structures, invariants, and pseudocode. Include failure modes and how you would test it."
+      }
+    ],
+    "max_output_tokens": 700,
+    "temperature": 0.2,
+    "stream": true
+  },
+  "response": {
+    "id": "2add11a7-057b-4302-979e-9a9c44aff6ea",
+    "object": "response",
+    "created_at": 1770774733,
+    "status": "incomplete",
+    "error": null,
+    "incomplete_details": null,
+    "instructions": null,
+    "reasoning": {
+      "effort": null,
+      "summary": null
+    },
+    "temperature": 0.2,
+    "model": "openai/gpt-5.2",
+    "output": [
+      {
+        "type": "message",
+        "role": "assistant",
+        "id": "0b1dbee5-f988-47ce-a4da-669f097915fa",
+        "status": "incomplete",
+        "content": [
+          {
+            "type": "output_text",
+            "text": "Requirements/assumptions\n- Multi-tenant: tenantId partitions limits and accounting.\n- Enforce:\n  - Per-user limit within a tenant (e.g., 100 req/min per user).\n  - Global tenant limit (e.g., 10k req/min across all users in tenant).\n- Distributed service (multiple instances). Needs correctness under concurrency.\n- Prefer low latency; allow configurable tradeoff between strictness and availability.\n\nAPI\n- Synchronous decision API (common for gateways)\n  - checkAndConsume(tenantId, userId, cost=1, now=epochMillis) -> Decision\n    - Decision:\n      - allowed: bool\n      - retryAfterMs: int (0 if allowed)\n      - remainingUser: int (optional)\n      - remainingTenant: int (optional)\n      - resetUserAtMs: epochMillis (optional)\n      - resetTenantAtMs: epochMillis (optional)\n- Admin/config API\n  - setLimits(tenantId, userLimit: RateSpec, tenantLimit: RateSpec)\n  - getLimits(tenantId) -> {userLimit, tenantLimit}\n- Observability\n  - getCounters(tenantId, userId) -> debug snapshot (optional, internal only)\n\nRateSpec\n- windowMs (e.g., 60_000)\n- maxTokens (e.g., 100)\n- algorithm: token_bucket (recommended) or fixed_window/sliding_window\n- burst: for token bucket, maxTokens is burst capacity\n\nCore approach\n- Use token bucket for both scopes:\n  - Bucket A: (tenantId, userId)\n  - Bucket B: (tenantId, GLOBAL)\n- A request is allowed only if both buckets can consume cost tokens atomically (or with safe rollback).\n- Store buckets in a strongly consistent, low-latency shared store (Redis is typical).\n- Implement atomic multi-bucket consume via a single Lua script (Redis) or a transactional KV (FoundationDB, etcd with STM-like pattern).\n\nData structures (logical)\n- Keying\n  - user bucket key: rl:{tenantId}:u:{userId}\n  - tenant bucket key: rl:{tenantId}:g\n- Bucket state (per key)\n  - tokens: float (or fixed-point int)\n  - lastRefillMs: int64\n- Config\n  - cfg:{tenantId} -> serialized RateSpec for user and tenant\n  - Optionally cache configs in-process with TTL.\n\nInvariants\n- Safety\n  - tokens never exceed capacity (maxTokens).\n  - tokens never drop below 0 after a successful consume.\n  - A request is allowed iff both buckets have >= cost tokens at the same logical time.\n- Atomicity\n  - No request consumes from only one bucket (no partial success).\n- Monotonic refill\n  - lastRefillMs only moves forward.\n- Expiry\n  - Bucket keys expire after inactivity > windowMs (or > timeToFull + slack) to bound memory.\n\nRedis Lua pseudocode (atomic check+consume for both buckets)\nInputs\n- KEYS[1] = userKey\n- KEYS[2] = tenantKey\n- ARGV:\n  - nowMs\n  - cost\n  - userRate: maxTokens, windowMs\n  - tenantRate: maxTokens, windowMs\n\nHelper: refill(bucketTokens, lastMs, nowMs,",
+            "annotations": []
+          }
+        ]
+      }
+    ],
+    "tools": [],
+    "usage": {
+      "input_tokens": 78,
+      "input_tokens_details": {
+        "cached_tokens": 0
+      },
+      "output_tokens": 700,
+      "output_tokens_details": {
+        "reasoning_tokens": 0
+      },
+      "total_tokens": 778
+    }
+  },
+  "text": "Requirements/assumptions\n- Multi-tenant: tenantId partitions limits and accounting.\n- Enforce:\n  - Per-user limit within a tenant (e.g., 100 req/min per user).\n  - Global tenant limit (e.g., 10k req/min across all users in tenant).\n- Distributed service (multiple instances). Needs correctness under concurrency.\n- Prefer low latency; allow configurable tradeoff between strictness and availability.\n\nAPI\n- Synchronous decision API (common for gateways)\n  - checkAndConsume(tenantId, userId, cost=1, now=epochMillis) -> Decision\n    - Decision:\n      - allowed: bool\n      - retryAfterMs: int (0 if allowed)\n      - remainingUser: int (optional)\n      - remainingTenant: int (optional)\n      - resetUserAtMs: epochMillis (optional)\n      - resetTenantAtMs: epochMillis (optional)\n- Admin/config API\n  - setLimits(tenantId, userLimit: RateSpec, tenantLimit: RateSpec)\n  - getLimits(tenantId) -> {userLimit, tenantLimit}\n- Observability\n  - getCounters(tenantId, userId) -> debug snapshot (optional, internal only)\n\nRateSpec\n- windowMs (e.g., 60_000)\n- maxTokens (e.g., 100)\n- algorithm: token_bucket (recommended) or fixed_window/sliding_window\n- burst: for token bucket, maxTokens is burst capacity\n\nCore approach\n- Use token bucket for both scopes:\n  - Bucket A: (tenantId, userId)\n  - Bucket B: (tenantId, GLOBAL)\n- A request is allowed only if both buckets can consume cost tokens atomically (or with safe rollback).\n- Store buckets in a strongly consistent, low-latency shared store (Redis is typical).\n- Implement atomic multi-bucket consume via a single Lua script (Redis) or a transactional KV (FoundationDB, etcd with STM-like pattern).\n\nData structures (logical)\n- Keying\n  - user bucket key: rl:{tenantId}:u:{userId}\n  - tenant bucket key: rl:{tenantId}:g\n- Bucket state (per key)\n  - tokens: float (or fixed-point int)\n  - lastRefillMs: int64\n- Config\n  - cfg:{tenantId} -> serialized RateSpec for user and tenant\n  - Optionally cache configs in-process with TTL.\n\nInvariants\n- Safety\n  - tokens never exceed capacity (maxTokens).\n  - tokens never drop below 0 after a successful consume.\n  - A request is allowed iff both buckets have >= cost tokens at the same logical time.\n- Atomicity\n  - No request consumes from only one bucket (no partial success).\n- Monotonic refill\n  - lastRefillMs only moves forward.\n- Expiry\n  - Bucket keys expire after inactivity > windowMs (or > timeToFull + slack) to bound memory.\n\nRedis Lua pseudocode (atomic check+consume for both buckets)\nInputs\n- KEYS[1] = userKey\n- KEYS[2] = tenantKey\n- ARGV:\n  - nowMs\n  - cost\n  - userRate: maxTokens, windowMs\n  - tenantRate: maxTokens, windowMs\n\nHelper: refill(bucketTokens, lastMs, nowMs,",
+  "metadata": {
+    "task": "limiter",
+    "stage": "openai_draft",
+    "stream_fallback": true
+  }
+}

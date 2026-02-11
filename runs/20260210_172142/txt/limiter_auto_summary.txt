@@ -1,0 +1,16 @@
+Here are 5 bullet points summarizing the design:
+
+• Token-bucket rate limiter enforcing per-user and per-tenant limits via Redis Cluster with atomic
+  operations
+
+• Uses hash-tagged keys `rl:{tenant_id}:user:{user_id}` ensuring same-slot placement for atomic
+  multi-key operations
+
+• Lua script atomically checks/updates both user and tenant buckets, with monotonic clock
+  enforcement
+
+• Local token leasing reduces Redis calls: clients lease token batches, track locally, return unused
+  tokens
+
+• Handles failures gracefully: Redis down allows traffic with logging, partitions degrade to local-
+  only mode

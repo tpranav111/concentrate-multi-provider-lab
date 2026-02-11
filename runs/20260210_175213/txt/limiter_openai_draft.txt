@@ -1,0 +1,81 @@
+Requirements/assumptions
+- Multi-tenant: tenantId partitions limits and accounting.
+
+- Enforce:
+
+- Per-user limit within a tenant (e.g., 100 req/min per user).
+- Global tenant limit (e.g., 10k req/min across all users in tenant).
+- Distributed service (multiple instances). Needs correctness under concurrency.
+- Prefer low latency; allow configurable tradeoff between strictness and availability.
+
+API
+- Synchronous decision API (common for gateways)
+- checkAndConsume(tenantId, userId, cost=1, now=epochMillis) -> Decision
+
+- Decision:
+
+- allowed: bool
+- retryAfterMs: int (0 if allowed)
+- remainingUser: int (optional)
+- remainingTenant: int (optional)
+- resetUserAtMs: epochMillis (optional)
+- resetTenantAtMs: epochMillis (optional)
+- Admin/config API
+- setLimits(tenantId, userLimit: RateSpec, tenantLimit: RateSpec)
+- getLimits(tenantId) -> {userLimit, tenantLimit}
+- Observability
+- getCounters(tenantId, userId) -> debug snapshot (optional, internal only)
+
+RateSpec
+- windowMs (e.g., 60_000)
+- maxTokens (e.g., 100)
+- algorithm: token_bucket (recommended) or fixed_window/sliding_window
+- burst: for token bucket, maxTokens is burst capacity
+
+Core approach
+
+- Use token bucket for both scopes:
+
+- Bucket A: (tenantId, userId)
+- Bucket B: (tenantId, GLOBAL)
+- A request is allowed only if both buckets can consume cost tokens atomically (or with safe
+  rollback).
+- Store buckets in a strongly consistent, low-latency shared store (Redis is typical).
+- Implement atomic multi-bucket consume via a single Lua script (Redis) or a transactional KV
+  (FoundationDB, etcd with STM-like pattern).
+
+Data structures (logical)
+- Keying
+- user bucket key: rl:{tenantId}:u:{userId}
+- tenant bucket key: rl:{tenantId}:g
+- Bucket state (per key)
+- tokens: float (or fixed-point int)
+- lastRefillMs: int64
+- Config
+- cfg:{tenantId} -> serialized RateSpec for user and tenant
+- Optionally cache configs in-process with TTL.
+
+Invariants
+- Safety
+- tokens never exceed capacity (maxTokens).
+- tokens never drop below 0 after a successful consume.
+- A request is allowed iff both buckets have >= cost tokens at the same logical time.
+- Atomicity
+- No request consumes from only one bucket (no partial success).
+- Monotonic refill
+- lastRefillMs only moves forward.
+- Expiry
+- Bucket keys expire after inactivity > windowMs (or > timeToFull + slack) to bound memory.
+
+Redis Lua pseudocode (atomic check+consume for both buckets) Inputs
+- KEYS[1] = userKey
+- KEYS[2] = tenantKey
+
+- ARGV:
+
+- nowMs
+- cost
+- userRate: maxTokens, windowMs
+- tenantRate: maxTokens, windowMs
+
+Helper: refill(bucketTokens, lastMs, nowMs,

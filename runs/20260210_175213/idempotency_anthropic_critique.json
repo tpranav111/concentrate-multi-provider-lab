@@ -1,0 +1,65 @@
+{
+  "payload": {
+    "model": "anthropic/claude-opus-4-5",
+    "input": [
+      {
+        "role": "system",
+        "content": "You are a senior backend engineer. Be concise, structured, and practical. Use bullet points where appropriate. Do not use bold markdown."
+      },
+      {
+        "role": "user",
+        "content": "Critique the following design. Identify risks, missing edge cases, and propose improvements with concrete changes.\n\nGoals\n- Allow clients to safely retry payment-creation calls without creating multiple charges.\n- Guarantee at-most-once \u201ccharge intent\u201d creation per idempotency key.\n- Prevent double-charges even under:\n  - client retries/timeouts\n  - server restarts\n  - concurrent requests\n  - downstream PSP (payment service provider) retries/timeouts\n\nCore concepts\n- Idempotency key (client-provided): unique per logical payment attempt.\n- Idempotency scope: key must be unique per merchant/account + endpoint + (optionally) API version.\n- Request fingerprint: hash of the \u201cidempotent-relevant\u201d request fields to detect key reuse with different payload.\n- Payment intent / charge intent: internal canonical record representing the payment operation.\n- Downstream idempotency: pass a stable key to the PSP so the PSP also dedupes.\n\nAPI contract\n- Client sends header: Idempotency-Key: <uuid or random string>\n- Optional: Idempotency-Key-TTL or rely on server default (e.g., 24h)\n- Server returns:\n  - 201 Created with payment_id and status, or\n  - 200 OK with same response for retries, or\n  - 409 Conflict if same key reused with different request fingerprint\n- Include response headers:\n  - Idempotency-Key: <echo>\n  - Idempotency-Status: created|replayed|in_progress\n  - Retry-After when in_progress\n\nData model (relational example)\n1) idempotency_keys\n- id (pk)\n- merchant_id (or account_id/tenant_id)\n- endpoint (e.g., \u201cPOST /v1/payments\u201d)\n- idem_key (string)\n- request_hash (char(64))  // sha256 of canonicalized request\n- status (enum: IN_PROGRESS, COMPLETED, FAILED)\n- payment_id (nullable)     // internal payment intent id\n- response_code (int, nullable)\n- response_body (jsonb, nullable)  // store canonical response for replay\n- response_headers (jsonb, nullable) // optional\n- created_at, updated_at\n- expires_at (for TTL/cleanup)\nIndexes/constraints\n- unique (merchant_id, endpoint, idem_key)\n- index (expires_at) for cleanup\n\n2) payments (payment intents)\n- payment_id (pk)\n- merchant_id\n- amount, currency\n- payment_method_id (or token)\n- customer_id (optional)\n- status (enum: REQUIRES_ACTION, AUTHORIZED, CAPTURED, FAILED, CANCELED)\n- psp (string)\n- psp_payment_id (nullable)  // charge/intent id at PSP\n- psp_idempotency_key (string) // stable derived key\n- created_at, updated_at\nConstraints\n- unique (psp, psp_idempotency_key) if you store it and want extra safety\n- optional: unique (merchant_id, client_reference) if you support client-side order ids\n\n3) payment_events (optional but recommended)\n- event_id (pk)\n- payment_id (fk)\n- type (AUTHORIZED, CAPTURED, FAILED, etc.)\n- payload (jsonb)\n- created_at\n\nRequest fingerprinting\n- Canonicalize the request to avoid false mismatches:\n  - include: amount, currency, merchant_id, payment_method token, capture flag,"
+      }
+    ],
+    "max_output_tokens": 600,
+    "top_p": 0.9,
+    "stream": true
+  },
+  "response": {
+    "id": "bb0cdae3-2cdb-4bee-976e-e60306636dde",
+    "object": "response",
+    "created_at": 1770774814,
+    "status": "completed",
+    "error": null,
+    "incomplete_details": null,
+    "instructions": null,
+    "reasoning": {
+      "effort": null,
+      "summary": null
+    },
+    "model": "anthropic/claude-opus-4-5",
+    "output": [
+      {
+        "type": "message",
+        "role": "assistant",
+        "id": "b02fd909-f5c9-4a4f-8386-630e5402e694",
+        "status": "completed",
+        "content": [
+          {
+            "type": "output_text",
+            "text": "# Design Critique\n\n## Strengths\n\n- Solid foundation: separate idempotency tracking from payment records\n- Request fingerprinting prevents key reuse attacks\n- Downstream PSP idempotency key propagation\n- IN_PROGRESS state handles concurrent requests\n\n---\n\n## Critical Risks\n\n### 1. Race condition in idempotency key creation\n\nThe design implies check-then-insert, which is vulnerable:\n\n```\n-- Thread A: SELECT ... WHERE idem_key = 'abc' -> not found\n-- Thread B: SELECT ... WHERE idem_key = 'abc' -> not found\n-- Thread A: INSERT ... -> success\n-- Thread B: INSERT ... -> constraint violation (best case) or duplicate charge (worst case)\n```\n\nFix: Use INSERT ... ON CONFLICT or explicit row-level locking:\n\n```sql\nINSERT INTO idempotency_keys (merchant_id, endpoint, idem_key, request_hash, status)\nVALUES ($1, $2, $3, $4, 'IN_PROGRESS')\nON CONFLICT (merchant_id, endpoint, idem_key) DO NOTHING\nRETURNING id;\n-- If no row returned, SELECT existing and check request_hash\n```\n\n### 2. No transaction boundary specification\n\nMissing: what happens if PSP call succeeds but DB commit fails?\n\nScenario:\n- Insert idempotency key (IN_PROGRESS)\n- Call PSP -> charge created\n- DB connection dies before COMMIT\n- Retry creates second charge at PSP\n\nFix: Derive psp_idempotency_key deterministically BEFORE any DB write:\n\n```\npsp_idempotency_key = HMAC(secret, merchant_id || idem_key || endpoint)\n```\n\nThis ensures PSP deduplication works even if your DB state is lost.\n\n### 3. IN_PROGRESS state can become stuck\n\nIf server crashes mid-processing, IN_PROGRESS records are never resolved.\n\nFix: Add processing_started_at and implement:\n- Timeout threshold (e.g., 30 seconds)\n- Background job to reconcile stuck records by querying PSP\n- Allow retry to proceed if IN_PROGRESS exceeds timeout AND PSP confirms no charge exists\n\n```sql\nALTER TABLE idempotency_keys ADD COLUMN processing_started_at TIMESTAMP;\n-- Retry logic:\nWHERE status = 'IN_PROGRESS' \n  AND processing_started_at < NOW() - INTERVAL '30 seconds'\n```\n\n### 4. FAILED status ambiguity\n\nFAILED could mean:\n- Validation error (safe to retry with same key? probably",
+            "annotations": []
+          }
+        ]
+      }
+    ],
+    "tools": [],
+    "usage": {
+      "input_tokens": 889,
+      "input_tokens_details": {
+        "cached_tokens": 0
+      },
+      "output_tokens": 600,
+      "output_tokens_details": {
+        "reasoning_tokens": 0
+      },
+      "total_tokens": 1489
+    }
+  },
+  "text": "# Design Critique\n\n## Strengths\n\n- Solid foundation: separate idempotency tracking from payment records\n- Request fingerprinting prevents key reuse attacks\n- Downstream PSP idempotency key propagation\n- IN_PROGRESS state handles concurrent requests\n\n---\n\n## Critical Risks\n\n### 1. Race condition in idempotency key creation\n\nThe design implies check-then-insert, which is vulnerable:\n\n```\n-- Thread A: SELECT ... WHERE idem_key = 'abc' -> not found\n-- Thread B: SELECT ... WHERE idem_key = 'abc' -> not found\n-- Thread A: INSERT ... -> success\n-- Thread B: INSERT ... -> constraint violation (best case) or duplicate charge (worst case)\n```\n\nFix: Use INSERT ... ON CONFLICT or explicit row-level locking:\n\n```sql\nINSERT INTO idempotency_keys (merchant_id, endpoint, idem_key, request_hash, status)\nVALUES ($1, $2, $3, $4, 'IN_PROGRESS')\nON CONFLICT (merchant_id, endpoint, idem_key) DO NOTHING\nRETURNING id;\n-- If no row returned, SELECT existing and check request_hash\n```\n\n### 2. No transaction boundary specification\n\nMissing: what happens if PSP call succeeds but DB commit fails?\n\nScenario:\n- Insert idempotency key (IN_PROGRESS)\n- Call PSP -> charge created\n- DB connection dies before COMMIT\n- Retry creates second charge at PSP\n\nFix: Derive psp_idempotency_key deterministically BEFORE any DB write:\n\n```\npsp_idempotency_key = HMAC(secret, merchant_id || idem_key || endpoint)\n```\n\nThis ensures PSP deduplication works even if your DB state is lost.\n\n### 3. IN_PROGRESS state can become stuck\n\nIf server crashes mid-processing, IN_PROGRESS records are never resolved.\n\nFix: Add processing_started_at and implement:\n- Timeout threshold (e.g., 30 seconds)\n- Background job to reconcile stuck records by querying PSP\n- Allow retry to proceed if IN_PROGRESS exceeds timeout AND PSP confirms no charge exists\n\n```sql\nALTER TABLE idempotency_keys ADD COLUMN processing_started_at TIMESTAMP;\n-- Retry logic:\nWHERE status = 'IN_PROGRESS' \n  AND processing_started_at < NOW() - INTERVAL '30 seconds'\n```\n\n### 4. FAILED status ambiguity\n\nFAILED could mean:\n- Validation error (safe to retry with same key? probably",
+  "metadata": {
+    "task": "idempotency",
+    "stage": "anthropic_critique",
+    "stream_fallback": true
+  }
+}

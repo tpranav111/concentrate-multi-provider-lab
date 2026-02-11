@@ -1,0 +1,125 @@
+# Revised Final Design: Distributed Token-Bucket Rate Limiter (Tenant + User + Global) with Cluster
+Safety, Leasing, and Failure Modes
+
+## Goals
+
+- Enforce rate limits at:
+
+- Per-user within tenant
+- Per-tenant global (shared across users)
+- Safe in Redis Cluster (no cross-slot multi-key atomicity assumptions)
+- Low latency at high RPS via local token leasing
+- Explicit behavior on Redis failures
+- Correct refill behavior under clock skew
+
+Non-goals
+- Perfect global fairness under all failure/partition scenarios (we provide bounded inconsistency
+  with documented tradeoffs)
+
+---
+
+## Data Model
+
+### Key naming (Redis Cluster slotting) To preserve atomicity when needed, all keys that must be
+updated together include the same hash tag.
+
+- Per-user bucket:
+
+- Key: `rl:{tenant_id}:user:{user_id}`
+
+- Per-tenant global bucket:
+
+- Key: `rl:{tenant_id}:global`
+
+Both keys include `{tenant_id}` so they hash to the same slot in Redis Cluster.
+
+Tradeoff
+- All rate-limit traffic for a tenant concentrates on one shard. This is acceptable for most
+  tenants; for extremely large tenants, use the “eventual global” mode described later.
+
+### Bucket fields (hash)
+
+For each bucket key:
+
+- `tokens` (float)
+- `last_refill_ms` (int)
+- `capacity` (float) optional if static config is not embedded
+- `refill_per_ms` (float) optional if static config is not embedded
+
+TTL
+- Set key TTL to `ceil(capacity / refill_rate) * 2` (or a fixed max like 1h) so idle tenants/users
+  expire.
+
+---
+
+## Core Algorithm
+
+### Token bucket math
+
+Given:
+
+- `capacity`
+- `refill_rate_per_ms`
+- `now_ms`
+- `tokens`, `last_refill_ms`
+
+Compute:
+
+- `effective_now = max(now_ms, last_refill_ms)` (monotonic enforcement)
+- `delta = effective_now - last_refill_ms`
+- `new_tokens = min(capacity, tokens + delta * refill_rate_per_ms)`
+- If `new_tokens >= cost` then allow and set `tokens = new_tokens - cost`
+- Else deny and set `tokens = new_tokens` (still update last_refill_ms)
+
+Return:
+
+- `allowed` (0/1)
+- `remaining_tokens`
+- `retry_after_ms` (if denied)
+- `reset_after_ms` (time to full)
+
+---
+
+## Atomic Consumption Across User + Global (Strong Mode)
+
+### When to use
+- Default mode: strong enforcement of both per-user and per-tenant global in one atomic operation.
+
+### Redis Lua script (single EVAL, same slot)
+
+Inputs:
+
+- KEYS[1] = user key `rl:{tenant}:user:{user}`
+- KEYS[2] = global key `rl:{tenant}:global`
+
+- ARGV includes:
+
+- `now_ms`
+- user: `capacity_u`, `refill_per_ms_u`
+- global: `capacity_g`, `refill_per_ms_g`
+- `cost` (usually 1)
+- `ttl_ms_user`, `ttl_ms_global`
+
+Behavior:
+
+- Load both buckets (initialize if missing with full capacity and last_refill_ms = now_ms)
+- Refill both using monotonic `effective_now = max(now_ms, last_refill_ms)`
+
+- If both have enough tokens:
+
+- decrement both
+- update both hashes + TTLs
+- return allowed
+
+- Else:
+
+- update both with refilled values (no decrement)
+- return denied with max(retry_after_user, retry_after_global)
+
+Notes:
+
+- This is atomic only because both keys share `{tenant_id}` and therefore are in the same hash slot.
+
+---
+
+## Scaling Improvement: Local Token Leasing (Red

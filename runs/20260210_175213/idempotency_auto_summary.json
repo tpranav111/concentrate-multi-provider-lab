@@ -1,0 +1,81 @@
+{
+  "payload": {
+    "model": "auto",
+    "input": [
+      {
+        "role": "system",
+        "content": "You are a senior backend engineer. Be concise, structured, and practical. Use bullet points where appropriate. Do not use bold markdown."
+      },
+      {
+        "role": "user",
+        "content": "Summarize the final revised design in 5 bullet points, each under 18 words.\n\n# Revised Final Design: Idempotent Payment Create\n\n## Goals\n- Exactly-once effect per (merchant_id, endpoint, idem_key) at both:\n  - Our API layer (consistent response replay)\n  - PSP layer (no duplicate charges even if our DB commit fails)\n- Safe under concurrency, crashes, and retries\n- Clear retry semantics for failures\n\n---\n\n## Data Model\n\n### Table: idempotency_keys\n- Purpose: Track request fingerprint + processing state + cached response\n\nColumns (suggested):\n- merchant_id (PK part)\n- endpoint (PK part) (e.g., \"POST /payments\")\n- idem_key (PK part)\n- request_hash (sha256 of canonical request payload + relevant headers)\n- status (enum):\n  - IN_PROGRESS\n  - SUCCEEDED\n  - FAILED_RETRYABLE\n  - FAILED_NONRETRYABLE\n- processing_started_at (timestamp)\n- updated_at (timestamp)\n- psp_idempotency_key (string) (stored for debugging/auditing; derived deterministically)\n- payment_id (nullable) (internal payment record id)\n- response_code (int, nullable)\n- response_body (jsonb, nullable)\n- error_code (string, nullable)\n- error_message (string, nullable)\n\nIndexes/constraints:\n- Primary key: (merchant_id, endpoint, idem_key)\n- Optional index for stuck scans: (status, processing_started_at)\n\n### Table: payments\n- Purpose: Business record of the payment attempt/result\n- Contains: merchant_id, amount, currency, customer refs, psp_charge_id, status, etc.\n- Unique constraint recommended: (merchant_id, psp_charge_id) to prevent double-ingest\n\n---\n\n## Deterministic PSP Idempotency Key (Critical)\nDerive before any DB write so PSP dedup works even if our DB transaction fails:\n\n- psp_idempotency_key = base64url(HMAC_SHA256(psp_secret, merchant_id + \"|\" + endpoint + \"|\" + idem_key))\n\nNotes:\n- Use a PSP-specific secret (rotateable).\n- Keep length within PSP limits (truncate safely if needed, e.g., first 32 chars of hex digest).\n\n---\n\n## Request Fingerprinting\n- Compute request_hash from a canonical representation of the request:\n  - Include all fields that affect the charge (amount, currency, payment_method token, capture flag, etc.)\n  - Exclude non-semantic fields (timestamps, request_id)\n- Store request_hash in idempotency_keys and enforce:\n  - Same idem_key must match same request_hash\n  - Mismatch => 409 Conflict (idempotency key reuse attack / client bug)\n\n---\n\n## API Flow: POST /payments\n\n### Step 0: Precompute\n- request_hash = SHA256(canonical_request)\n- psp_idempotency_key = HMAC-derived (as above)\n\n### Step 1: Atomically create or fetch idempotency row (no check-then-insert)\nUse a single statement to avoid races:\n\n```sql\nINSERT INTO idempotency_keys (\n  merchant_id, endpoint, idem_key, request_hash,\n  status, processing_started_at, updated_at, psp_idempotency_key\n)\nVALUES ($1, $2, $3, $4, 'IN_PROGRESS', NOW(), NOW(), $5)\nON CONFLICT (merchant_id, endpoint, idem_key)\nDO NOTHING\nRETURNING merchant_id, endpoint, idem_key, request_hash, status, processing_started_at,\n          response_code, response_body, psp_idempotency_key;\n```\n\n- If INSERT returned a row: we are the owner for this attempt; continue.\n- If no row returned: SELECT the existing row and proceed based on its state.\n\n### Step 2: Load existing row when INSERT didn\u2019t win\n```sql\nSELECT merchant_id, endpoint, idem_key, request_hash, status, processing_started_at,"
+      }
+    ],
+    "max_output_tokens": 300,
+    "temperature": 0.2,
+    "routing": {
+      "strategy": "min",
+      "metric": "cost"
+    },
+    "stream": true
+  },
+  "response": {
+    "id": "22525111-88d8-4657-904d-cc3d2884e787",
+    "object": "response",
+    "created_at": 1770774837,
+    "status": "completed",
+    "error": null,
+    "incomplete_details": null,
+    "instructions": null,
+    "reasoning": {
+      "effort": null,
+      "summary": null
+    },
+    "temperature": 0.2,
+    "model": "cloudflare/qwen3-30b",
+    "output": [
+      {
+        "type": "reasoning",
+        "id": "1fddd21c-78f0-4a5f-a7bf-4afdf54d821a",
+        "summary": [],
+        "content": [
+          {
+            "type": "reasoning_text",
+            "text": "\nOkay, I need to summarize the final revised design for idempotent payment create into five bullet points, each under 18 words. Let me start by understanding the key components of the design.\n\nFirst, the main goal is to ensure exactly-once processing per (merchant_id, endpoint, idem_key) at both the API and PSP layers. That's crucial for avoiding duplicates. So the first bullet should mention that.\n\nNext, the data model has two tables: idempotency_keys and payments. The idempotency_keys track the request state, and payments store the actual payment records. Maybe I can mention the two-table structure here.\n\nThen, there's the deterministic PSP idempotency key. It's derived using HMAC to ensure uniqueness even if the DB fails. That's important for the PSP layer's deduplication. So the third point could be about generating this key.\n\nThe request fingerprinting part involves computing a hash of the request to detect changes. If the hash doesn't match, it's a conflict. That's another key point for the fourth bullet.\n\nLastly, the API flow uses an atomic insert to handle concurrency. If the insert fails, it checks the existing row. The fifth bullet should cover the atomic operation and handling existing rows.\n\nLet me check each bullet to ensure they're under 18 words. Also, make sure they're concise and cover the main aspects without getting too technical.\n"
+          }
+        ]
+      },
+      {
+        "type": "message",
+        "role": "assistant",
+        "id": "f637f0a0-a3e9-4fa9-9c9b-a9389357f29a",
+        "status": "completed",
+        "content": [
+          {
+            "type": "output_text",
+            "text": "\n\n- Ensures exactly-once processing",
+            "annotations": []
+          }
+        ]
+      }
+    ],
+    "tools": [],
+    "usage": {
+      "input_tokens": 882,
+      "input_tokens_details": {
+        "cached_tokens": 0
+      },
+      "output_tokens": 300,
+      "output_tokens_details": {
+        "reasoning_tokens": 0
+      },
+      "total_tokens": 1182
+    }
+  },
+  "text": "- Ensures exactly-once processing",
+  "metadata": {
+    "task": "idempotency",
+    "stage": "auto_summary",
+    "stream_fallback": true
+  }
+}

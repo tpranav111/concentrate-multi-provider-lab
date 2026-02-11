@@ -1,0 +1,65 @@
+{
+  "payload": {
+    "model": "anthropic/claude-opus-4-5",
+    "input": [
+      {
+        "role": "system",
+        "content": "You are a senior backend engineer. Be concise, structured, and practical. Use bullet points where appropriate. Do not use bold markdown."
+      },
+      {
+        "role": "user",
+        "content": "Critique the following design. Identify risks, missing edge cases, and propose improvements with concrete changes.\n\nGoals\n- Allow clients to safely retry payment requests without creating multiple charges.\n- Provide exactly-once effect for \u201ccreate payment\u201d from the client\u2019s perspective, despite network timeouts and retries.\n- Prevent double-charges even under concurrency, crashes, and partial failures.\n\nAPI contract\n- Client must send an Idempotency-Key header (opaque string, unique per intended payment).\n- Key scope: per merchant/account + endpoint (e.g., POST /payments).\n- Optional: Idempotency-Key-TTL or server-defined TTL (e.g., 24\u201372h).\n- Server returns:\n  - Same response body/status for the same key (within TTL) if the request is \u201cequivalent\u201d.\n  - 409 Conflict (or 422) if the same key is reused with different request parameters.\n\nData model (relational example)\n1) idempotency_keys\n- id (uuid, pk)\n- merchant_id (uuid, not null)\n- idempotency_key (varchar, not null)\n- endpoint (varchar, not null)  // e.g. \"POST /payments\"\n- request_hash (char(64), not null)  // sha256 of canonical request payload + relevant headers\n- status (enum: IN_PROGRESS, COMPLETED, FAILED)\n- locked_at (timestamp)\n- expires_at (timestamp, indexed)\n- response_code (int, nullable)\n- response_headers (jsonb, nullable)  // optional\n- response_body (jsonb, nullable)\n- payment_id (uuid, nullable)  // link to created payment\n- error_code (varchar, nullable)\n- created_at, updated_at\n\nConstraints / indexes\n- Unique(merchant_id, endpoint, idempotency_key)\n- Index(expires_at) for cleanup\n- Optional partial index on status=IN_PROGRESS for monitoring\n\n2) payments\n- id (uuid, pk)\n- merchant_id (uuid, not null)\n- idempotency_key_id (uuid, nullable, fk -> idempotency_keys.id)  // optional but useful\n- amount (numeric, not null)\n- currency (char(3), not null)\n- customer_id (uuid, nullable)\n- payment_method_id (uuid, not null)\n- status (enum: CREATED, AUTHORIZED, CAPTURED, FAILED, CANCELED)\n- provider (varchar, not null)\n- provider_payment_id (varchar, nullable)  // unique per provider\n- provider_idempotency_key (varchar, nullable)  // what you send to provider\n- created_at, updated_at\n\nConstraints / indexes\n- Unique(provider, provider_payment_id) when provider_payment_id is present\n- Optional: Unique(merchant_id, idempotency_key_id) to enforce 1 payment per idempotency record\n\n3) outbox_events (recommended for async provider calls / webhooks)\n- id (uuid pk)\n- aggregate_type (e.g., \"payment\")\n- aggregate_id (payment.id)\n- type (e.g., \"PAYMENT_CREATE_REQUESTED\")\n- payload (jsonb)\n- status (PENDING, SENT, FAILED)\n- created_at, updated_at\n\nRequest flow (POST /payments)\n0) Canonicalize and hash request\n- Build request_hash from:\n  - amount, currency, payment_method_id, customer_id, capture_mode, metadata (canonical JSON)\n  - merchant_id and endpoint are already part of uniqueness scope\n- Purpose:"
+      }
+    ],
+    "max_output_tokens": 600,
+    "top_p": 0.9,
+    "stream": true
+  },
+  "response": {
+    "id": "c636fa24-4c3c-401a-acda-7dbd86c9200b",
+    "object": "response",
+    "created_at": 1770772985,
+    "status": "completed",
+    "error": null,
+    "incomplete_details": null,
+    "instructions": null,
+    "reasoning": {
+      "effort": null,
+      "summary": null
+    },
+    "model": "anthropic/claude-opus-4-5",
+    "output": [
+      {
+        "type": "message",
+        "role": "assistant",
+        "id": "b31ca81d-205e-41d3-805d-10c562aab03c",
+        "status": "completed",
+        "content": [
+          {
+            "type": "output_text",
+            "text": "# Design Critique: Idempotent Payment System\n\n## Critical Risks\n\n### 1. Race condition in idempotency key acquisition\n- The design mentions `locked_at` but doesn't specify the locking mechanism\n- Two concurrent requests with the same key could both read \"no existing key\" and proceed to insert\n- Fix: Use `INSERT ... ON CONFLICT DO NOTHING RETURNING id` or `SELECT FOR UPDATE SKIP LOCKED` pattern\n- The unique constraint alone is insufficient because you need to distinguish between \"I won the insert\" vs \"someone else won\"\n\n### 2. Incomplete request flow documentation\n- Section 0 cuts off at \"Purpose:\" - the actual flow logic is missing\n- Without explicit state transitions, implementers will make inconsistent choices\n\n### 3. IN_PROGRESS state recovery is underspecified\n- What happens when a request crashes after setting IN_PROGRESS but before COMPLETED/FAILED?\n- `locked_at` exists but no timeout/recovery mechanism is documented\n- Risk: Orphaned IN_PROGRESS records permanently block that idempotency key\n- Fix: Define a lock timeout (e.g., 30s), allow subsequent requests to claim stale locks\n\n### 4. Provider idempotency key generation strategy missing\n- `provider_idempotency_key` is nullable with no generation rule\n- If you retry to the provider with a different key, you get double charges\n- Fix: Deterministically derive from `idempotency_keys.id` or `(merchant_id, idempotency_key)` hash\n\n### 5. Outbox pattern is incomplete for exactly-once provider calls\n- Outbox exists but relationship to the main flow is unclear\n- If you call the provider synchronously AND use outbox, you need to clarify which path applies when\n- If provider call fails mid-flight, how does outbox retry without the response?\n\n## Missing Edge Cases\n\n### Request equivalence\n- `request_hash` uses SHA256 of canonical JSON, but:\n  - JSON key ordering sensitivity not specified\n  - Floating point representation for amounts (use string/decimal)\n  - What about optional fields that are omitted vs explicitly null?\n  - Metadata ordering if it's a map\n\n### TTL and state interactions\n- What if a key expires while status is IN_PROGRESS?\n- What if cleanup deletes an idempotency_keys row but the payment exists?\n- The `payments.idempotency_key_id` FK would break or become orphaned\n\n### Partial provider success\n- Provider returns success but your DB commit fails\n- You now have a charge at the provider but no local record\n- Next retry: provider",
+            "annotations": []
+          }
+        ]
+      }
+    ],
+    "tools": [],
+    "usage": {
+      "input_tokens": 894,
+      "input_tokens_details": {
+        "cached_tokens": 0
+      },
+      "output_tokens": 600,
+      "output_tokens_details": {
+        "reasoning_tokens": 0
+      },
+      "total_tokens": 1494
+    }
+  },
+  "text": "# Design Critique: Idempotent Payment System\n\n## Critical Risks\n\n### 1. Race condition in idempotency key acquisition\n- The design mentions `locked_at` but doesn't specify the locking mechanism\n- Two concurrent requests with the same key could both read \"no existing key\" and proceed to insert\n- Fix: Use `INSERT ... ON CONFLICT DO NOTHING RETURNING id` or `SELECT FOR UPDATE SKIP LOCKED` pattern\n- The unique constraint alone is insufficient because you need to distinguish between \"I won the insert\" vs \"someone else won\"\n\n### 2. Incomplete request flow documentation\n- Section 0 cuts off at \"Purpose:\" - the actual flow logic is missing\n- Without explicit state transitions, implementers will make inconsistent choices\n\n### 3. IN_PROGRESS state recovery is underspecified\n- What happens when a request crashes after setting IN_PROGRESS but before COMPLETED/FAILED?\n- `locked_at` exists but no timeout/recovery mechanism is documented\n- Risk: Orphaned IN_PROGRESS records permanently block that idempotency key\n- Fix: Define a lock timeout (e.g., 30s), allow subsequent requests to claim stale locks\n\n### 4. Provider idempotency key generation strategy missing\n- `provider_idempotency_key` is nullable with no generation rule\n- If you retry to the provider with a different key, you get double charges\n- Fix: Deterministically derive from `idempotency_keys.id` or `(merchant_id, idempotency_key)` hash\n\n### 5. Outbox pattern is incomplete for exactly-once provider calls\n- Outbox exists but relationship to the main flow is unclear\n- If you call the provider synchronously AND use outbox, you need to clarify which path applies when\n- If provider call fails mid-flight, how does outbox retry without the response?\n\n## Missing Edge Cases\n\n### Request equivalence\n- `request_hash` uses SHA256 of canonical JSON, but:\n  - JSON key ordering sensitivity not specified\n  - Floating point representation for amounts (use string/decimal)\n  - What about optional fields that are omitted vs explicitly null?\n  - Metadata ordering if it's a map\n\n### TTL and state interactions\n- What if a key expires while status is IN_PROGRESS?\n- What if cleanup deletes an idempotency_keys row but the payment exists?\n- The `payments.idempotency_key_id` FK would break or become orphaned\n\n### Partial provider success\n- Provider returns success but your DB commit fails\n- You now have a charge at the provider but no local record\n- Next retry: provider",
+  "metadata": {
+    "task": "idempotency",
+    "stage": "anthropic_critique",
+    "stream_fallback": true
+  }
+}

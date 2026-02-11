@@ -1,0 +1,65 @@
+{
+  "payload": {
+    "model": "anthropic/claude-opus-4-5",
+    "input": [
+      {
+        "role": "system",
+        "content": "You are a senior backend engineer. Be concise, structured, and practical. Use bullet points where appropriate. Do not use bold markdown."
+      },
+      {
+        "role": "user",
+        "content": "Critique the following design. Identify risks, missing edge cases, and propose improvements with concrete changes.\n\nRequirements/assumptions\n- Multi-tenant: tenant_id partitions limits and fairness.\n- Enforce:\n  - Per-user limit within a tenant (e.g., 10 rps/user).\n  - Global tenant limit (e.g., 10k rps/tenant) or truly global across all tenants (both are similar; I\u2019ll describe tenant-global and note how to extend).\n- Distributed service (multiple instances) with low latency.\n- Prefer \u201callow/deny now\u201d decision; optionally return retry_after.\n\nHigh-level approach\n- Use token bucket (or GCRA) for both dimensions:\n  - Bucket A: (tenant_id, user_id) per-user\n  - Bucket B: (tenant_id) global-for-tenant\n- A request is allowed iff it can consume 1 token from both buckets atomically.\n- Store buckets in a centralized strongly-consistent-ish store with atomic update (Redis Lua, DynamoDB conditional update, etc.).\n- For high scale, optionally add local in-memory pre-allocation (\u201cleases\u201d) to reduce central store QPS.\n\nAPI\n1) Decision API (sync)\n- POST /v1/rate-limit/check\n  - body:\n    - tenant_id: string\n    - user_id: string\n    - key: string (optional; endpoint/action dimension)\n    - cost: int (default 1; supports weighted requests)\n    - now_ms: int (optional; server time if omitted)\n    - limits_override: optional (for internal callers)\n  - response:\n    - allowed: bool\n    - retry_after_ms: int (0 if allowed)\n    - remaining_user_tokens: float (optional)\n    - remaining_global_tokens: float (optional)\n    - reset_user_ms: int (optional)\n    - reset_global_ms: int (optional)\n    - decision_id: string (for tracing)\n\n2) Config API (admin)\n- PUT /v1/rate-limit/config/tenant/{tenant_id}\n  - body:\n    - user_bucket: { rate_per_sec, burst }\n    - global_bucket: { rate_per_sec, burst }\n    - optional: per-key overrides (endpoint/action)\n- GET /v1/rate-limit/config/tenant/{tenant_id}\n\n3) Observability\n- GET /v1/rate-limit/metrics (or export Prometheus)\n- Structured logs with tenant_id/user_id hashed.\n\nData model / data structures\nToken bucket state per key:\n- tokens: float\n- last_refill_ms: int\n- rate_per_ms: float\n- burst: float\n\nKeys\n- user bucket key: rl:{tenant_id}:{user_id}:{key?}\n- global bucket key: rl:{tenant_id}:global:{key?}\n- config key: rlcfg:{tenant_id}\n\nStore representation (Redis example)\n- Hash per bucket:\n  - tokens (string float)\n  - last_refill_ms (int)\n  - rate_per_ms (float) (can be derived from config; storing avoids extra reads)\n  - burst (float)\n- TTL:\n  - Set TTL to something like ceil(burst/rate) * 2 to allow idle expiry.\n\nCore invariants\n- Safety: tokens never go below 0 after a successful consume.\n- Capacity: tokens never exceed burst after refill.\n- Monotonic time: last_refill_ms only moves forward (handle clock skew).\n- Atomicity: for each request, either both"
+      }
+    ],
+    "max_output_tokens": 600,
+    "top_p": 0.9,
+    "stream": true
+  },
+  "response": {
+    "id": "29793a42-955a-4f78-9163-e23c827be4a0",
+    "object": "response",
+    "created_at": 1770772931,
+    "status": "completed",
+    "error": null,
+    "incomplete_details": null,
+    "instructions": null,
+    "reasoning": {
+      "effort": null,
+      "summary": null
+    },
+    "model": "anthropic/claude-opus-4-5",
+    "output": [
+      {
+        "type": "message",
+        "role": "assistant",
+        "id": "56621af0-8294-4d60-89b4-938c9ad76f66",
+        "status": "completed",
+        "content": [
+          {
+            "type": "output_text",
+            "text": "# Design Critique and Improvements\n\n## Critical Risks\n\n### 1. Atomicity Gap Across Two Keys\nThe design requires consuming from two buckets atomically, but Redis Lua scripts operating on multiple keys can only be atomic if keys hash to the same slot (cluster mode) or you use single-node Redis.\n\n- Risk: In Redis Cluster, keys `rl:{tenant_id}:{user_id}` and `rl:{tenant_id}:global` may land on different shards, breaking atomicity.\n- Impact: Race conditions where user bucket decrements but global fails, or vice versa.\n\nProposed fix:\n```\n-- Use hash tags to force same slot\nuser_key:   rl:{tenant_id}:{user_id}:{key?}\nglobal_key: rl:{tenant_id}:global:{key?}\n-- Both contain {tenant_id}, so same slot in Redis Cluster\n```\nThis works but concentrates all traffic for a tenant on one shard, limiting horizontal scaling for large tenants.\n\nAlternative: Accept eventual consistency for global bucket (decrement optimistically, reconcile async). Document the tradeoff.\n\n### 2. Single Point of Failure / Latency\nCentralized store means every request hits Redis. At 10k rps/tenant with many tenants, this becomes a bottleneck.\n\n- Risk: Redis latency spikes (network, GC, persistence) directly impact request latency.\n- Risk: Redis failure = all requests denied or allowed (fail-open vs fail-closed decision needed).\n\nProposed fix:\n- Implement local token leasing (mentioned but not detailed):\n```\nLocal instance requests lease of N tokens from central store\nServes requests locally until lease exhausted or TTL expires\nLease size: min(burst * 0.1, rate_per_sec * lease_duration_sec)\nLease TTL: 1-5 seconds (tunable)\n```\n- Define failure mode explicitly in config: `on_store_failure: allow | deny | allow_with_shadow_count`\n\n### 3. Clock Skew Handling Incomplete\n\"Monotonic time: last_refill_ms only moves forward\" is stated but not enforced in the design.\n\n- Risk: If `now_ms` is client-provided and drifts backward, tokens could be incorrectly calculated.\n- Risk: Server clock drift across instances causes inconsistent refill calculations.\n\nProposed fix:\n```lua\n-- In Lua script\nlocal now = tonumber(ARGV[1])\nlocal last = tonumber(redis.call('HGET', key, 'last_refill",
+            "annotations": []
+          }
+        ]
+      }
+    ],
+    "tools": [],
+    "usage": {
+      "input_tokens": 911,
+      "input_tokens_details": {
+        "cached_tokens": 0
+      },
+      "output_tokens": 600,
+      "output_tokens_details": {
+        "reasoning_tokens": 0
+      },
+      "total_tokens": 1511
+    }
+  },
+  "text": "# Design Critique and Improvements\n\n## Critical Risks\n\n### 1. Atomicity Gap Across Two Keys\nThe design requires consuming from two buckets atomically, but Redis Lua scripts operating on multiple keys can only be atomic if keys hash to the same slot (cluster mode) or you use single-node Redis.\n\n- Risk: In Redis Cluster, keys `rl:{tenant_id}:{user_id}` and `rl:{tenant_id}:global` may land on different shards, breaking atomicity.\n- Impact: Race conditions where user bucket decrements but global fails, or vice versa.\n\nProposed fix:\n```\n-- Use hash tags to force same slot\nuser_key:   rl:{tenant_id}:{user_id}:{key?}\nglobal_key: rl:{tenant_id}:global:{key?}\n-- Both contain {tenant_id}, so same slot in Redis Cluster\n```\nThis works but concentrates all traffic for a tenant on one shard, limiting horizontal scaling for large tenants.\n\nAlternative: Accept eventual consistency for global bucket (decrement optimistically, reconcile async). Document the tradeoff.\n\n### 2. Single Point of Failure / Latency\nCentralized store means every request hits Redis. At 10k rps/tenant with many tenants, this becomes a bottleneck.\n\n- Risk: Redis latency spikes (network, GC, persistence) directly impact request latency.\n- Risk: Redis failure = all requests denied or allowed (fail-open vs fail-closed decision needed).\n\nProposed fix:\n- Implement local token leasing (mentioned but not detailed):\n```\nLocal instance requests lease of N tokens from central store\nServes requests locally until lease exhausted or TTL expires\nLease size: min(burst * 0.1, rate_per_sec * lease_duration_sec)\nLease TTL: 1-5 seconds (tunable)\n```\n- Define failure mode explicitly in config: `on_store_failure: allow | deny | allow_with_shadow_count`\n\n### 3. Clock Skew Handling Incomplete\n\"Monotonic time: last_refill_ms only moves forward\" is stated but not enforced in the design.\n\n- Risk: If `now_ms` is client-provided and drifts backward, tokens could be incorrectly calculated.\n- Risk: Server clock drift across instances causes inconsistent refill calculations.\n\nProposed fix:\n```lua\n-- In Lua script\nlocal now = tonumber(ARGV[1])\nlocal last = tonumber(redis.call('HGET', key, 'last_refill",
+  "metadata": {
+    "task": "limiter",
+    "stage": "anthropic_critique",
+    "stream_fallback": true
+  }
+}

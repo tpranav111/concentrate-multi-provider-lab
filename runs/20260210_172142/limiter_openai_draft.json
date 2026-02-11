@@ -1,0 +1,66 @@
+{
+  "payload": {
+    "model": "openai/gpt-5.2",
+    "input": [
+      {
+        "role": "system",
+        "content": "You are a senior backend engineer. Be concise, structured, and practical. Use bullet points where appropriate. Do not use bold markdown."
+      },
+      {
+        "role": "user",
+        "content": "Design a multi-tenant rate limiter that enforces both per-user and global limits. Provide an API, data structures, invariants, and pseudocode. Include failure modes and how you would test it."
+      }
+    ],
+    "max_output_tokens": 700,
+    "temperature": 0.2,
+    "stream": true
+  },
+  "response": {
+    "id": "69ae0ade-8a5e-4941-bd7a-899d8d38b32f",
+    "object": "response",
+    "created_at": 1770772902,
+    "status": "incomplete",
+    "error": null,
+    "incomplete_details": null,
+    "instructions": null,
+    "reasoning": {
+      "effort": null,
+      "summary": null
+    },
+    "temperature": 0.2,
+    "model": "openai/gpt-5.2",
+    "output": [
+      {
+        "type": "message",
+        "role": "assistant",
+        "id": "9601c77f-2014-4b68-ab69-cb99df88decc",
+        "status": "incomplete",
+        "content": [
+          {
+            "type": "output_text",
+            "text": "Requirements/assumptions\n- Multi-tenant: tenant_id partitions limits and fairness.\n- Enforce:\n  - Per-user limit within a tenant (e.g., 10 rps/user).\n  - Global tenant limit (e.g., 10k rps/tenant) or truly global across all tenants (both are similar; I\u2019ll describe tenant-global and note how to extend).\n- Distributed service (multiple instances) with low latency.\n- Prefer \u201callow/deny now\u201d decision; optionally return retry_after.\n\nHigh-level approach\n- Use token bucket (or GCRA) for both dimensions:\n  - Bucket A: (tenant_id, user_id) per-user\n  - Bucket B: (tenant_id) global-for-tenant\n- A request is allowed iff it can consume 1 token from both buckets atomically.\n- Store buckets in a centralized strongly-consistent-ish store with atomic update (Redis Lua, DynamoDB conditional update, etc.).\n- For high scale, optionally add local in-memory pre-allocation (\u201cleases\u201d) to reduce central store QPS.\n\nAPI\n1) Decision API (sync)\n- POST /v1/rate-limit/check\n  - body:\n    - tenant_id: string\n    - user_id: string\n    - key: string (optional; endpoint/action dimension)\n    - cost: int (default 1; supports weighted requests)\n    - now_ms: int (optional; server time if omitted)\n    - limits_override: optional (for internal callers)\n  - response:\n    - allowed: bool\n    - retry_after_ms: int (0 if allowed)\n    - remaining_user_tokens: float (optional)\n    - remaining_global_tokens: float (optional)\n    - reset_user_ms: int (optional)\n    - reset_global_ms: int (optional)\n    - decision_id: string (for tracing)\n\n2) Config API (admin)\n- PUT /v1/rate-limit/config/tenant/{tenant_id}\n  - body:\n    - user_bucket: { rate_per_sec, burst }\n    - global_bucket: { rate_per_sec, burst }\n    - optional: per-key overrides (endpoint/action)\n- GET /v1/rate-limit/config/tenant/{tenant_id}\n\n3) Observability\n- GET /v1/rate-limit/metrics (or export Prometheus)\n- Structured logs with tenant_id/user_id hashed.\n\nData model / data structures\nToken bucket state per key:\n- tokens: float\n- last_refill_ms: int\n- rate_per_ms: float\n- burst: float\n\nKeys\n- user bucket key: rl:{tenant_id}:{user_id}:{key?}\n- global bucket key: rl:{tenant_id}:global:{key?}\n- config key: rlcfg:{tenant_id}\n\nStore representation (Redis example)\n- Hash per bucket:\n  - tokens (string float)\n  - last_refill_ms (int)\n  - rate_per_ms (float) (can be derived from config; storing avoids extra reads)\n  - burst (float)\n- TTL:\n  - Set TTL to something like ceil(burst/rate) * 2 to allow idle expiry.\n\nCore invariants\n- Safety: tokens never go below 0 after a successful consume.\n- Capacity: tokens never exceed burst after refill.\n- Monotonic time: last_refill_ms only moves forward (handle clock skew).\n- Atomicity: for each request, either both",
+            "annotations": []
+          }
+        ]
+      }
+    ],
+    "tools": [],
+    "usage": {
+      "input_tokens": 78,
+      "input_tokens_details": {
+        "cached_tokens": 0
+      },
+      "output_tokens": 700,
+      "output_tokens_details": {
+        "reasoning_tokens": 0
+      },
+      "total_tokens": 778
+    }
+  },
+  "text": "Requirements/assumptions\n- Multi-tenant: tenant_id partitions limits and fairness.\n- Enforce:\n  - Per-user limit within a tenant (e.g., 10 rps/user).\n  - Global tenant limit (e.g., 10k rps/tenant) or truly global across all tenants (both are similar; I\u2019ll describe tenant-global and note how to extend).\n- Distributed service (multiple instances) with low latency.\n- Prefer \u201callow/deny now\u201d decision; optionally return retry_after.\n\nHigh-level approach\n- Use token bucket (or GCRA) for both dimensions:\n  - Bucket A: (tenant_id, user_id) per-user\n  - Bucket B: (tenant_id) global-for-tenant\n- A request is allowed iff it can consume 1 token from both buckets atomically.\n- Store buckets in a centralized strongly-consistent-ish store with atomic update (Redis Lua, DynamoDB conditional update, etc.).\n- For high scale, optionally add local in-memory pre-allocation (\u201cleases\u201d) to reduce central store QPS.\n\nAPI\n1) Decision API (sync)\n- POST /v1/rate-limit/check\n  - body:\n    - tenant_id: string\n    - user_id: string\n    - key: string (optional; endpoint/action dimension)\n    - cost: int (default 1; supports weighted requests)\n    - now_ms: int (optional; server time if omitted)\n    - limits_override: optional (for internal callers)\n  - response:\n    - allowed: bool\n    - retry_after_ms: int (0 if allowed)\n    - remaining_user_tokens: float (optional)\n    - remaining_global_tokens: float (optional)\n    - reset_user_ms: int (optional)\n    - reset_global_ms: int (optional)\n    - decision_id: string (for tracing)\n\n2) Config API (admin)\n- PUT /v1/rate-limit/config/tenant/{tenant_id}\n  - body:\n    - user_bucket: { rate_per_sec, burst }\n    - global_bucket: { rate_per_sec, burst }\n    - optional: per-key overrides (endpoint/action)\n- GET /v1/rate-limit/config/tenant/{tenant_id}\n\n3) Observability\n- GET /v1/rate-limit/metrics (or export Prometheus)\n- Structured logs with tenant_id/user_id hashed.\n\nData model / data structures\nToken bucket state per key:\n- tokens: float\n- last_refill_ms: int\n- rate_per_ms: float\n- burst: float\n\nKeys\n- user bucket key: rl:{tenant_id}:{user_id}:{key?}\n- global bucket key: rl:{tenant_id}:global:{key?}\n- config key: rlcfg:{tenant_id}\n\nStore representation (Redis example)\n- Hash per bucket:\n  - tokens (string float)\n  - last_refill_ms (int)\n  - rate_per_ms (float) (can be derived from config; storing avoids extra reads)\n  - burst (float)\n- TTL:\n  - Set TTL to something like ceil(burst/rate) * 2 to allow idle expiry.\n\nCore invariants\n- Safety: tokens never go below 0 after a successful consume.\n- Capacity: tokens never exceed burst after refill.\n- Monotonic time: last_refill_ms only moves forward (handle clock skew).\n- Atomicity: for each request, either both",
+  "metadata": {
+    "task": "limiter",
+    "stage": "openai_draft",
+    "stream_fallback": true
+  }
+}

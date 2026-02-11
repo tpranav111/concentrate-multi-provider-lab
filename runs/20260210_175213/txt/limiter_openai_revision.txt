@@ -1,0 +1,131 @@
+## Revised Design (Final)
+
+Goal: Enforce per-user and per-tenant rate limits using Redis token buckets with atomic decisions,
+no client-provided time, and reduced tenant-key hotspot risk.
+
+---
+
+## 1. Core Approach
+
+- Use Redis Lua scripts for:
+
+- Server-side time (`TIME`) to avoid clock skew
+- Atomic refill + decision + deduction across all involved buckets
+
+- Enforce two limits per request:
+
+- User bucket (per user)
+- Tenant bucket (per tenant), sharded to avoid a single hot key
+
+- Decision rule:
+
+- Allow only if all required buckets have enough tokens
+- Otherwise deny and return a computed `retryAfterMs`
+
+---
+
+## 2. Data Model
+
+### 2.1 Token Bucket State (per bucket key)
+
+Stored as a Redis hash:
+
+- `tokens` (number, can be fractional)
+- `lastRefillMs` (integer ms)
+
+Key naming:
+
+- User: `rl:{tenantId}:u:{userId}`
+- Tenant shard: `rl:{tenantId}:t:{shardId}`
+
+Notes:
+
+- Use `{tenantId}` hash tag so user + tenant shard keys can be co-located in Redis Cluster if
+  desired.
+- `shardId = hash(userId) % N` (stable, deterministic).
+
+### 2.2 RateSpec (per bucket type)
+
+Each bucket has:
+
+- `sustainRatePerSec` (float) – steady refill rate
+- `burstTokens` (float) – maximum capacity
+- `cost` (float) – tokens required per request (often 1, but can vary per endpoint)
+
+Tenant bucket should explicitly support different burst vs sustain:
+
+- Example:
+
+- Tenant sustain: 200 req/s
+- Tenant burst: 1000 tokens
+- User sustain: 5 req/s
+- User burst: 20 tokens
+
+---
+
+## 3. Tenant Hotspot Mitigation (Sharded Tenant Buckets)
+
+Problem: A single tenant key becomes a contention point.
+
+Solution:
+
+- Shard tenant capacity across N buckets:
+
+- `rl:{tenantId}:t:0..N-1`
+
+- Each shard has:
+
+- `burstTokensShard = tenantBurstTokens / N`
+- `sustainRateShard = tenantSustainRatePerSec / N`
+- Requests consume from exactly one shard determined by userId hash.
+- This reduces contention by ~N and keeps the operation to 2 keys (user + one tenant shard).
+
+Trade-off:
+
+- This is an approximation of a global tenant limit (not perfectly fair across shards).
+- In practice it’s acceptable and common; choose N based on peak RPS and acceptable variance.
+
+Recommended defaults:
+
+- N = 16 or 32 for large tenants; configurable per tenant tier.
+
+---
+
+## 4. Atomic Lua Script (No Client Time, No Rollback)
+
+### 4.1 Inputs
+
+Keys:
+
+- `KEYS[1] = userKey`
+- `KEYS[2] = tenantShardKey`
+
+Args (all numeric strings):
+
+- `ARGV[1] = userSustainRatePerSec`
+- `ARGV[2] = userBurstTokens`
+- `ARGV[3] = tenantSustainRatePerSecShard`
+- `ARGV[4] = tenantBurstTokensShard`
+- `ARGV[5] = cost`
+
+### 4.2 Behavior
+
+- Get server time via `TIME`
+- Refill both buckets to “now”
+- Check both buckets’ available tokens
+
+- If both sufficient:
+
+- Deduct from both
+- Return allowed
+
+- Else:
+
+- Do not deduct anything
+- Return denied + retryAfterMs computed as the max wait needed across the failing buckets
+
+### 4.3 Lua (complete, clean)
+
+```lua
+-- Token bucket helper
+local function refill_and_get(key, nowMs, rate

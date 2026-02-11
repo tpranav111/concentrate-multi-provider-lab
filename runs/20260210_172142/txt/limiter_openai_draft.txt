@@ -1,0 +1,91 @@
+Requirements/assumptions
+- Multi-tenant: tenant_id partitions limits and fairness.
+
+- Enforce:
+
+- Per-user limit within a tenant (e.g., 10 rps/user).
+- Global tenant limit (e.g., 10k rps/tenant) or truly global across all tenants (both are similar;
+  I’ll describe tenant-global and note how to extend).
+- Distributed service (multiple instances) with low latency.
+- Prefer “allow/deny now” decision; optionally return retry_after.
+
+High-level approach
+
+- Use token bucket (or GCRA) for both dimensions:
+
+- Bucket A: (tenant_id, user_id) per-user
+- Bucket B: (tenant_id) global-for-tenant
+- A request is allowed iff it can consume 1 token from both buckets atomically.
+- Store buckets in a centralized strongly-consistent-ish store with atomic update (Redis Lua,
+  DynamoDB conditional update, etc.).
+- For high scale, optionally add local in-memory pre-allocation (“leases”) to reduce central store
+  QPS.
+
+API 1) Decision API (sync)
+- POST /v1/rate-limit/check
+
+- body:
+
+- tenant_id: string
+- user_id: string
+- key: string (optional; endpoint/action dimension)
+- cost: int (default 1; supports weighted requests)
+- now_ms: int (optional; server time if omitted)
+- limits_override: optional (for internal callers)
+
+- response:
+
+- allowed: bool
+- retry_after_ms: int (0 if allowed)
+- remaining_user_tokens: float (optional)
+- remaining_global_tokens: float (optional)
+- reset_user_ms: int (optional)
+- reset_global_ms: int (optional)
+- decision_id: string (for tracing)
+
+2) Config API (admin)
+- PUT /v1/rate-limit/config/tenant/{tenant_id}
+
+- body:
+
+- user_bucket: { rate_per_sec, burst }
+- global_bucket: { rate_per_sec, burst }
+- optional: per-key overrides (endpoint/action)
+- GET /v1/rate-limit/config/tenant/{tenant_id}
+
+3) Observability
+- GET /v1/rate-limit/metrics (or export Prometheus)
+- Structured logs with tenant_id/user_id hashed.
+
+Data model / data structures
+
+Token bucket state per key:
+
+- tokens: float
+- last_refill_ms: int
+- rate_per_ms: float
+- burst: float
+
+Keys
+- user bucket key: rl:{tenant_id}:{user_id}:{key?}
+- global bucket key: rl:{tenant_id}:global:{key?}
+- config key: rlcfg:{tenant_id}
+
+Store representation (Redis example)
+
+- Hash per bucket:
+
+- tokens (string float)
+- last_refill_ms (int)
+- rate_per_ms (float) (can be derived from config; storing avoids extra reads)
+- burst (float)
+
+- TTL:
+
+- Set TTL to something like ceil(burst/rate) * 2 to allow idle expiry.
+
+Core invariants
+- Safety: tokens never go below 0 after a successful consume.
+- Capacity: tokens never exceed burst after refill.
+- Monotonic time: last_refill_ms only moves forward (handle clock skew).
+- Atomicity: for each request, either both

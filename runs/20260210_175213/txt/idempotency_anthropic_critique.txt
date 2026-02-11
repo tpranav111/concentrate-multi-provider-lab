@@ -1,0 +1,70 @@
+# Design Critique
+
+## Strengths
+
+- Solid foundation: separate idempotency tracking from payment records
+- Request fingerprinting prevents key reuse attacks
+- Downstream PSP idempotency key propagation
+- IN_PROGRESS state handles concurrent requests
+
+---
+
+## Critical Risks
+
+### 1. Race condition in idempotency key creation
+
+The design implies check-then-insert, which is vulnerable:
+
+```
+-- Thread A: SELECT ... WHERE idem_key = 'abc' -> not found
+-- Thread B: SELECT ... WHERE idem_key = 'abc' -> not found
+-- Thread A: INSERT ... -> success
+-- Thread B: INSERT ... -> constraint violation (best case) or duplicate charge (worst case)
+```
+
+Fix: Use INSERT ... ON CONFLICT or explicit row-level locking:
+
+```sql INSERT INTO idempotency_keys (merchant_id, endpoint, idem_key, request_hash, status) VALUES
+($1, $2, $3, $4, 'IN_PROGRESS') ON CONFLICT (merchant_id, endpoint, idem_key) DO NOTHING RETURNING
+id;
+-- If no row returned, SELECT existing and check request_hash
+```
+
+### 2. No transaction boundary specification
+
+Missing: what happens if PSP call succeeds but DB commit fails?
+
+Scenario:
+
+- Insert idempotency key (IN_PROGRESS)
+- Call PSP -> charge created
+- DB connection dies before COMMIT
+- Retry creates second charge at PSP
+
+Fix: Derive psp_idempotency_key deterministically BEFORE any DB write:
+
+``` psp_idempotency_key = HMAC(secret, merchant_id || idem_key || endpoint) ```
+
+This ensures PSP deduplication works even if your DB state is lost.
+
+### 3. IN_PROGRESS state can become stuck
+
+If server crashes mid-processing, IN_PROGRESS records are never resolved.
+
+Fix: Add processing_started_at and implement:
+
+- Timeout threshold (e.g., 30 seconds)
+- Background job to reconcile stuck records by querying PSP
+- Allow retry to proceed if IN_PROGRESS exceeds timeout AND PSP confirms no charge exists
+
+```sql ALTER TABLE idempotency_keys ADD COLUMN processing_started_at TIMESTAMP;
+
+-- Retry logic:
+
+WHERE status = 'IN_PROGRESS' AND processing_started_at < NOW() - INTERVAL '30 seconds' ```
+
+### 4. FAILED status ambiguity
+
+FAILED could mean:
+
+- Validation error (safe to retry with same key? probably

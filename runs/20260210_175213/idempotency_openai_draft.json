@@ -1,0 +1,66 @@
+{
+  "payload": {
+    "model": "openai/gpt-5.2",
+    "input": [
+      {
+        "role": "system",
+        "content": "You are a senior backend engineer. Be concise, structured, and practical. Use bullet points where appropriate. Do not use bold markdown."
+      },
+      {
+        "role": "user",
+        "content": "Design an idempotency strategy for a payments API with retries. Provide a data model, request flow, storage guarantees, and how to prevent double-charges."
+      }
+    ],
+    "max_output_tokens": 700,
+    "temperature": 0.2,
+    "stream": true
+  },
+  "response": {
+    "id": "ce10e388-f986-451d-91e8-fa5b0eeedbfc",
+    "object": "response",
+    "created_at": 1770774787,
+    "status": "incomplete",
+    "error": null,
+    "incomplete_details": null,
+    "instructions": null,
+    "reasoning": {
+      "effort": null,
+      "summary": null
+    },
+    "temperature": 0.2,
+    "model": "openai/gpt-5.2",
+    "output": [
+      {
+        "type": "message",
+        "role": "assistant",
+        "id": "7ca4fbe1-d999-4fac-80ae-8bef4af3e9d8",
+        "status": "incomplete",
+        "content": [
+          {
+            "type": "output_text",
+            "text": "Goals\n- Allow clients to safely retry payment-creation calls without creating multiple charges.\n- Guarantee at-most-once \u201ccharge intent\u201d creation per idempotency key.\n- Prevent double-charges even under:\n  - client retries/timeouts\n  - server restarts\n  - concurrent requests\n  - downstream PSP (payment service provider) retries/timeouts\n\nCore concepts\n- Idempotency key (client-provided): unique per logical payment attempt.\n- Idempotency scope: key must be unique per merchant/account + endpoint + (optionally) API version.\n- Request fingerprint: hash of the \u201cidempotent-relevant\u201d request fields to detect key reuse with different payload.\n- Payment intent / charge intent: internal canonical record representing the payment operation.\n- Downstream idempotency: pass a stable key to the PSP so the PSP also dedupes.\n\nAPI contract\n- Client sends header: Idempotency-Key: <uuid or random string>\n- Optional: Idempotency-Key-TTL or rely on server default (e.g., 24h)\n- Server returns:\n  - 201 Created with payment_id and status, or\n  - 200 OK with same response for retries, or\n  - 409 Conflict if same key reused with different request fingerprint\n- Include response headers:\n  - Idempotency-Key: <echo>\n  - Idempotency-Status: created|replayed|in_progress\n  - Retry-After when in_progress\n\nData model (relational example)\n1) idempotency_keys\n- id (pk)\n- merchant_id (or account_id/tenant_id)\n- endpoint (e.g., \u201cPOST /v1/payments\u201d)\n- idem_key (string)\n- request_hash (char(64))  // sha256 of canonicalized request\n- status (enum: IN_PROGRESS, COMPLETED, FAILED)\n- payment_id (nullable)     // internal payment intent id\n- response_code (int, nullable)\n- response_body (jsonb, nullable)  // store canonical response for replay\n- response_headers (jsonb, nullable) // optional\n- created_at, updated_at\n- expires_at (for TTL/cleanup)\nIndexes/constraints\n- unique (merchant_id, endpoint, idem_key)\n- index (expires_at) for cleanup\n\n2) payments (payment intents)\n- payment_id (pk)\n- merchant_id\n- amount, currency\n- payment_method_id (or token)\n- customer_id (optional)\n- status (enum: REQUIRES_ACTION, AUTHORIZED, CAPTURED, FAILED, CANCELED)\n- psp (string)\n- psp_payment_id (nullable)  // charge/intent id at PSP\n- psp_idempotency_key (string) // stable derived key\n- created_at, updated_at\nConstraints\n- unique (psp, psp_idempotency_key) if you store it and want extra safety\n- optional: unique (merchant_id, client_reference) if you support client-side order ids\n\n3) payment_events (optional but recommended)\n- event_id (pk)\n- payment_id (fk)\n- type (AUTHORIZED, CAPTURED, FAILED, etc.)\n- payload (jsonb)\n- created_at\n\nRequest fingerprinting\n- Canonicalize the request to avoid false mismatches:\n  - include: amount, currency, merchant_id, payment_method token, capture flag,",
+            "annotations": []
+          }
+        ]
+      }
+    ],
+    "tools": [],
+    "usage": {
+      "input_tokens": 69,
+      "input_tokens_details": {
+        "cached_tokens": 0
+      },
+      "output_tokens": 700,
+      "output_tokens_details": {
+        "reasoning_tokens": 0
+      },
+      "total_tokens": 769
+    }
+  },
+  "text": "Goals\n- Allow clients to safely retry payment-creation calls without creating multiple charges.\n- Guarantee at-most-once \u201ccharge intent\u201d creation per idempotency key.\n- Prevent double-charges even under:\n  - client retries/timeouts\n  - server restarts\n  - concurrent requests\n  - downstream PSP (payment service provider) retries/timeouts\n\nCore concepts\n- Idempotency key (client-provided): unique per logical payment attempt.\n- Idempotency scope: key must be unique per merchant/account + endpoint + (optionally) API version.\n- Request fingerprint: hash of the \u201cidempotent-relevant\u201d request fields to detect key reuse with different payload.\n- Payment intent / charge intent: internal canonical record representing the payment operation.\n- Downstream idempotency: pass a stable key to the PSP so the PSP also dedupes.\n\nAPI contract\n- Client sends header: Idempotency-Key: <uuid or random string>\n- Optional: Idempotency-Key-TTL or rely on server default (e.g., 24h)\n- Server returns:\n  - 201 Created with payment_id and status, or\n  - 200 OK with same response for retries, or\n  - 409 Conflict if same key reused with different request fingerprint\n- Include response headers:\n  - Idempotency-Key: <echo>\n  - Idempotency-Status: created|replayed|in_progress\n  - Retry-After when in_progress\n\nData model (relational example)\n1) idempotency_keys\n- id (pk)\n- merchant_id (or account_id/tenant_id)\n- endpoint (e.g., \u201cPOST /v1/payments\u201d)\n- idem_key (string)\n- request_hash (char(64))  // sha256 of canonicalized request\n- status (enum: IN_PROGRESS, COMPLETED, FAILED)\n- payment_id (nullable)     // internal payment intent id\n- response_code (int, nullable)\n- response_body (jsonb, nullable)  // store canonical response for replay\n- response_headers (jsonb, nullable) // optional\n- created_at, updated_at\n- expires_at (for TTL/cleanup)\nIndexes/constraints\n- unique (merchant_id, endpoint, idem_key)\n- index (expires_at) for cleanup\n\n2) payments (payment intents)\n- payment_id (pk)\n- merchant_id\n- amount, currency\n- payment_method_id (or token)\n- customer_id (optional)\n- status (enum: REQUIRES_ACTION, AUTHORIZED, CAPTURED, FAILED, CANCELED)\n- psp (string)\n- psp_payment_id (nullable)  // charge/intent id at PSP\n- psp_idempotency_key (string) // stable derived key\n- created_at, updated_at\nConstraints\n- unique (psp, psp_idempotency_key) if you store it and want extra safety\n- optional: unique (merchant_id, client_reference) if you support client-side order ids\n\n3) payment_events (optional but recommended)\n- event_id (pk)\n- payment_id (fk)\n- type (AUTHORIZED, CAPTURED, FAILED, etc.)\n- payload (jsonb)\n- created_at\n\nRequest fingerprinting\n- Canonicalize the request to avoid false mismatches:\n  - include: amount, currency, merchant_id, payment_method token, capture flag,",
+  "metadata": {
+    "task": "idempotency",
+    "stage": "openai_draft",
+    "stream_fallback": true
+  }
+}

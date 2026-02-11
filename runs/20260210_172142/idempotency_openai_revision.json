@@ -1,0 +1,66 @@
+{
+  "payload": {
+    "model": "openai/gpt-5.2",
+    "input": [
+      {
+        "role": "system",
+        "content": "You are a senior backend engineer. Be concise, structured, and practical. Use bullet points where appropriate. Do not use bold markdown."
+      },
+      {
+        "role": "user",
+        "content": "Revise the original design to address the critique below. Provide a clean, final version that integrates the improvements.\n\nCritique:\n# Design Critique: Idempotent Payment System\n\n## Critical Risks\n\n### 1. Race condition in idempotency key acquisition\n- The design mentions `locked_at` but doesn't specify the locking mechanism\n- Two concurrent requests with the same key could both read \"no existing key\" and proceed to insert\n- Fix: Use `INSERT ... ON CONFLICT DO NOTHING RETURNING id` or `SELECT FOR UPDATE SKIP LOCKED` pattern\n- The unique constraint alone is insufficient because you need to distinguish between \"I won the insert\" vs \"someone else won\"\n\n### 2. Incomplete request flow documentation\n- Section 0 cuts off at \"Purpose:\" - the actual flow logic is missing\n- Without explicit state transitions, implementers will make inconsistent choices\n\n### 3. IN_PROGRESS state recovery is underspecified\n- What happens when a request crashes after setting IN_PROGRESS but before COMPLETED/FAILED?\n- `locked_at` exists but no timeout/recovery mechanism is documented\n- Risk: Orphaned IN_PROGRESS records permanently block that idempotency key\n- Fix: Define a lock timeout (e.g., 30s), allow subsequent requests to claim stale locks\n\n### 4. Provider idempotency key generation strategy missing\n- `provider_idempotency_key` is nullable with no generation rule\n- If you retry to the provider with a different key, you get double charges\n- Fix: Deterministically derive from `idempotency_keys.id` or `(merchant_id, idempotency_key)` hash\n\n### 5. Outbox pattern is incomplete for exactly-once provider calls\n- Outbox exists but relationship to the main flow is unclear\n- If you call the provider synchronously AND use outbox, you need to clarify which path applies when\n- If provider call fails mid-flight, how does outbox retry without the response?\n\n## Missing Edge Cases\n\n### Request equivalence\n- `request_hash` uses SHA256 of canonical JSON, but:\n  - JSON key ordering sensitivity not specified\n  - Floating point representation for amounts (use string/decimal)\n  - What about optional fields that are omitted vs explicitly null?\n  - Metadata ordering if it's a map\n\n### TTL and state interactions\n- What if a key expires while status is IN_PROGRESS?\n- What if cleanup deletes an idempotency_keys row but the payment exists?\n- The `payments.idempotency_key_id` FK would break or become orphaned\n\n### Partial provider success\n- Provider returns success but your DB commit fails\n- You now have a charge at the provider but no local record\n- Next retry: provider"
+      }
+    ],
+    "max_output_tokens": 800,
+    "temperature": 0.5,
+    "stream": true
+  },
+  "response": {
+    "id": "a5338b42-23de-4f13-9ad1-045fd9bd0732",
+    "object": "response",
+    "created_at": 1770772986,
+    "status": "incomplete",
+    "error": null,
+    "incomplete_details": null,
+    "instructions": null,
+    "reasoning": {
+      "effort": null,
+      "summary": null
+    },
+    "temperature": 0.5,
+    "model": "openai/gpt-5.2",
+    "output": [
+      {
+        "type": "message",
+        "role": "assistant",
+        "id": "18e1bb3b-3576-43bd-a728-7e6c2553bda1",
+        "status": "incomplete",
+        "content": [
+          {
+            "type": "output_text",
+            "text": "# Final Revised Design: Idempotent Payment System\n\n## 0. Goals and invariants\n\n- Exactly-once effect for a given (merchant_id, idempotency_key) at our API boundary:\n  - Same key + equivalent request => same response (or eventual same response)\n  - Same key + different request => 409 Conflict (Idempotency-Key reuse)\n- At-most-once charge at the provider:\n  - All provider attempts for a given payment use the same provider_idempotency_key\n- Crash-safe recovery:\n  - IN_PROGRESS cannot block forever; stale locks can be reclaimed\n- Clear, implementable flow with explicit state transitions\n\nNon-goals:\n- Global exactly-once across all failures without provider support. We rely on provider idempotency + reconciliation.\n\n## 1. Data model\n\n### 1.1 idempotency_keys\n\nColumns:\n- id (pk)\n- merchant_id (fk)\n- idempotency_key (string)\n- request_hash (char(64))  // SHA-256 of canonical request\n- status (enum): IN_PROGRESS, COMPLETED, FAILED\n- locked_by (uuid)         // request/worker token\n- locked_at (timestamptz)\n- response_code (int)      // HTTP status for replay\n- response_body (jsonb)    // canonical response payload\n- payment_id (fk nullable) // set when payment row exists\n- created_at, updated_at\n- expires_at (timestamptz) // TTL for completed/failed records only (see rules)\n\nConstraints / indexes:\n- unique (merchant_id, idempotency_key)\n- index (merchant_id, status, locked_at)\n- index (expires_at)\n\n### 1.2 payments\n\nColumns:\n- id (pk)\n- merchant_id\n- amount_decimal (numeric(18,2))  // no floats\n- currency (char(3))\n- status (enum): CREATED, PROVIDER_PENDING, SUCCEEDED, FAILED\n- provider (enum/string)\n- provider_payment_id (string nullable)\n- provider_idempotency_key (string not null)\n- idempotency_key_id (fk not null) // points to idempotency_keys.id\n- created_at, updated_at\n\nConstraints / indexes:\n- unique (provider, provider_idempotency_key)  // protects against duplicates if we ever re-send\n- unique (merchant_id, idempotency_key_id)     // 1 payment per idempotency record\n\n### 1.3 outbox_events\n\nColumns:\n- id (pk)\n- aggregate_type = 'payment'\n- aggregate_id = payments.id\n- event_type = 'CAPTURE' | 'AUTHORIZE' | etc\n- payload (jsonb)\n- status: PENDING, PROCESSING, SENT, DEAD\n- attempts (int)\n- next_attempt_at (timestamptz)\n- locked_by, locked_at\n- created_at, updated_at\n\nConstraints / indexes:\n- index (status, next_attempt_at)\n- index (locked_at)\n\n## 2. Canonical request hashing (request equivalence)\n\nWe compute request_hash from a canonical form to avoid false mismatches.\n\nRules:\n- Parse JSON into a typed internal struct (not raw JSON).\n- Normalize:\n  - Object keys sorted lexicographically on serialization\n  - Omitted vs null:\n    - Treat omitted and explicit null as equivalent only for fields defined as optional-nullable; otherwise they differ\n  - Metadata/map fields:\n    - Keys sorted; values normalized recursively\n  - Amount:\n    - Use decimal string input; store as numeric; canonical serialize with fixed scale (e.g., 2) and no scientific notation\n  - Arrays:\n    - Preserve order (arrays are order-sensitive)\n- Serialize canonical struct to UTF-8 JSON (stable serializer) and SHA-256.\n\nIf request_hash differs for same (merchant_id,",
+            "annotations": []
+          }
+        ]
+      }
+    ],
+    "tools": [],
+    "usage": {
+      "input_tokens": 599,
+      "input_tokens_details": {
+        "cached_tokens": 0
+      },
+      "output_tokens": 800,
+      "output_tokens_details": {
+        "reasoning_tokens": 0
+      },
+      "total_tokens": 1399
+    }
+  },
+  "text": "# Final Revised Design: Idempotent Payment System\n\n## 0. Goals and invariants\n\n- Exactly-once effect for a given (merchant_id, idempotency_key) at our API boundary:\n  - Same key + equivalent request => same response (or eventual same response)\n  - Same key + different request => 409 Conflict (Idempotency-Key reuse)\n- At-most-once charge at the provider:\n  - All provider attempts for a given payment use the same provider_idempotency_key\n- Crash-safe recovery:\n  - IN_PROGRESS cannot block forever; stale locks can be reclaimed\n- Clear, implementable flow with explicit state transitions\n\nNon-goals:\n- Global exactly-once across all failures without provider support. We rely on provider idempotency + reconciliation.\n\n## 1. Data model\n\n### 1.1 idempotency_keys\n\nColumns:\n- id (pk)\n- merchant_id (fk)\n- idempotency_key (string)\n- request_hash (char(64))  // SHA-256 of canonical request\n- status (enum): IN_PROGRESS, COMPLETED, FAILED\n- locked_by (uuid)         // request/worker token\n- locked_at (timestamptz)\n- response_code (int)      // HTTP status for replay\n- response_body (jsonb)    // canonical response payload\n- payment_id (fk nullable) // set when payment row exists\n- created_at, updated_at\n- expires_at (timestamptz) // TTL for completed/failed records only (see rules)\n\nConstraints / indexes:\n- unique (merchant_id, idempotency_key)\n- index (merchant_id, status, locked_at)\n- index (expires_at)\n\n### 1.2 payments\n\nColumns:\n- id (pk)\n- merchant_id\n- amount_decimal (numeric(18,2))  // no floats\n- currency (char(3))\n- status (enum): CREATED, PROVIDER_PENDING, SUCCEEDED, FAILED\n- provider (enum/string)\n- provider_payment_id (string nullable)\n- provider_idempotency_key (string not null)\n- idempotency_key_id (fk not null) // points to idempotency_keys.id\n- created_at, updated_at\n\nConstraints / indexes:\n- unique (provider, provider_idempotency_key)  // protects against duplicates if we ever re-send\n- unique (merchant_id, idempotency_key_id)     // 1 payment per idempotency record\n\n### 1.3 outbox_events\n\nColumns:\n- id (pk)\n- aggregate_type = 'payment'\n- aggregate_id = payments.id\n- event_type = 'CAPTURE' | 'AUTHORIZE' | etc\n- payload (jsonb)\n- status: PENDING, PROCESSING, SENT, DEAD\n- attempts (int)\n- next_attempt_at (timestamptz)\n- locked_by, locked_at\n- created_at, updated_at\n\nConstraints / indexes:\n- index (status, next_attempt_at)\n- index (locked_at)\n\n## 2. Canonical request hashing (request equivalence)\n\nWe compute request_hash from a canonical form to avoid false mismatches.\n\nRules:\n- Parse JSON into a typed internal struct (not raw JSON).\n- Normalize:\n  - Object keys sorted lexicographically on serialization\n  - Omitted vs null:\n    - Treat omitted and explicit null as equivalent only for fields defined as optional-nullable; otherwise they differ\n  - Metadata/map fields:\n    - Keys sorted; values normalized recursively\n  - Amount:\n    - Use decimal string input; store as numeric; canonical serialize with fixed scale (e.g., 2) and no scientific notation\n  - Arrays:\n    - Preserve order (arrays are order-sensitive)\n- Serialize canonical struct to UTF-8 JSON (stable serializer) and SHA-256.\n\nIf request_hash differs for same (merchant_id,",
+  "metadata": {
+    "task": "idempotency",
+    "stage": "openai_revision",
+    "stream_fallback": true
+  }
+}

@@ -1,0 +1,16 @@
+Here are 5 bullet points summarizing the final revised design:
+
+• Idempotency guarantee: Same merchant+key+request returns identical response; different request
+  triggers 409 Conflict error.
+
+• Provider safety: Each payment uses unique provider_idempotency_key, preventing duplicate charges
+  across retries.
+
+• Three-table architecture: idempotency_keys tracks requests, payments stores transactions,
+  outbox_events handles async messaging.
+
+• Crash recovery: IN_PROGRESS locks expire after timeout, allowing stale requests to be reclaimed
+  safely.
+
+• Request equivalence: SHA-256 hash of canonicalized JSON determines if requests match, handling
+  nulls/ordering consistently.

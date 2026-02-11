@@ -1,0 +1,66 @@
+{
+  "payload": {
+    "model": "openai/gpt-5.2",
+    "input": [
+      {
+        "role": "system",
+        "content": "You are a senior backend engineer. Be concise, structured, and practical. Use bullet points where appropriate. Do not use bold markdown."
+      },
+      {
+        "role": "user",
+        "content": "Revise the original design to address the critique below. Provide a clean, final version that integrates the improvements.\n\nCritique:\n# Design Critique\n\n## Strengths\n\n- Solid foundation: separate idempotency tracking from payment records\n- Request fingerprinting prevents key reuse attacks\n- Downstream PSP idempotency key propagation\n- IN_PROGRESS state handles concurrent requests\n\n---\n\n## Critical Risks\n\n### 1. Race condition in idempotency key creation\n\nThe design implies check-then-insert, which is vulnerable:\n\n```\n-- Thread A: SELECT ... WHERE idem_key = 'abc' -> not found\n-- Thread B: SELECT ... WHERE idem_key = 'abc' -> not found\n-- Thread A: INSERT ... -> success\n-- Thread B: INSERT ... -> constraint violation (best case) or duplicate charge (worst case)\n```\n\nFix: Use INSERT ... ON CONFLICT or explicit row-level locking:\n\n```sql\nINSERT INTO idempotency_keys (merchant_id, endpoint, idem_key, request_hash, status)\nVALUES ($1, $2, $3, $4, 'IN_PROGRESS')\nON CONFLICT (merchant_id, endpoint, idem_key) DO NOTHING\nRETURNING id;\n-- If no row returned, SELECT existing and check request_hash\n```\n\n### 2. No transaction boundary specification\n\nMissing: what happens if PSP call succeeds but DB commit fails?\n\nScenario:\n- Insert idempotency key (IN_PROGRESS)\n- Call PSP -> charge created\n- DB connection dies before COMMIT\n- Retry creates second charge at PSP\n\nFix: Derive psp_idempotency_key deterministically BEFORE any DB write:\n\n```\npsp_idempotency_key = HMAC(secret, merchant_id || idem_key || endpoint)\n```\n\nThis ensures PSP deduplication works even if your DB state is lost.\n\n### 3. IN_PROGRESS state can become stuck\n\nIf server crashes mid-processing, IN_PROGRESS records are never resolved.\n\nFix: Add processing_started_at and implement:\n- Timeout threshold (e.g., 30 seconds)\n- Background job to reconcile stuck records by querying PSP\n- Allow retry to proceed if IN_PROGRESS exceeds timeout AND PSP confirms no charge exists\n\n```sql\nALTER TABLE idempotency_keys ADD COLUMN processing_started_at TIMESTAMP;\n-- Retry logic:\nWHERE status = 'IN_PROGRESS' \n  AND processing_started_at < NOW() - INTERVAL '30 seconds'\n```\n\n### 4. FAILED status ambiguity\n\nFAILED could mean:\n- Validation error (safe to retry with same key? probably"
+      }
+    ],
+    "max_output_tokens": 800,
+    "temperature": 0.5,
+    "stream": true
+  },
+  "response": {
+    "id": "b8d2f871-988c-4bee-a639-e6ee7cfc8f09",
+    "object": "response",
+    "created_at": 1770774815,
+    "status": "incomplete",
+    "error": null,
+    "incomplete_details": null,
+    "instructions": null,
+    "reasoning": {
+      "effort": null,
+      "summary": null
+    },
+    "temperature": 0.5,
+    "model": "openai/gpt-5.2",
+    "output": [
+      {
+        "type": "message",
+        "role": "assistant",
+        "id": "367320c2-8b0a-49c3-82a7-426d822c8015",
+        "status": "incomplete",
+        "content": [
+          {
+            "type": "output_text",
+            "text": "# Revised Final Design: Idempotent Payment Create\n\n## Goals\n- Exactly-once effect per (merchant_id, endpoint, idem_key) at both:\n  - Our API layer (consistent response replay)\n  - PSP layer (no duplicate charges even if our DB commit fails)\n- Safe under concurrency, crashes, and retries\n- Clear retry semantics for failures\n\n---\n\n## Data Model\n\n### Table: idempotency_keys\n- Purpose: Track request fingerprint + processing state + cached response\n\nColumns (suggested):\n- merchant_id (PK part)\n- endpoint (PK part) (e.g., \"POST /payments\")\n- idem_key (PK part)\n- request_hash (sha256 of canonical request payload + relevant headers)\n- status (enum):\n  - IN_PROGRESS\n  - SUCCEEDED\n  - FAILED_RETRYABLE\n  - FAILED_NONRETRYABLE\n- processing_started_at (timestamp)\n- updated_at (timestamp)\n- psp_idempotency_key (string) (stored for debugging/auditing; derived deterministically)\n- payment_id (nullable) (internal payment record id)\n- response_code (int, nullable)\n- response_body (jsonb, nullable)\n- error_code (string, nullable)\n- error_message (string, nullable)\n\nIndexes/constraints:\n- Primary key: (merchant_id, endpoint, idem_key)\n- Optional index for stuck scans: (status, processing_started_at)\n\n### Table: payments\n- Purpose: Business record of the payment attempt/result\n- Contains: merchant_id, amount, currency, customer refs, psp_charge_id, status, etc.\n- Unique constraint recommended: (merchant_id, psp_charge_id) to prevent double-ingest\n\n---\n\n## Deterministic PSP Idempotency Key (Critical)\nDerive before any DB write so PSP dedup works even if our DB transaction fails:\n\n- psp_idempotency_key = base64url(HMAC_SHA256(psp_secret, merchant_id + \"|\" + endpoint + \"|\" + idem_key))\n\nNotes:\n- Use a PSP-specific secret (rotateable).\n- Keep length within PSP limits (truncate safely if needed, e.g., first 32 chars of hex digest).\n\n---\n\n## Request Fingerprinting\n- Compute request_hash from a canonical representation of the request:\n  - Include all fields that affect the charge (amount, currency, payment_method token, capture flag, etc.)\n  - Exclude non-semantic fields (timestamps, request_id)\n- Store request_hash in idempotency_keys and enforce:\n  - Same idem_key must match same request_hash\n  - Mismatch => 409 Conflict (idempotency key reuse attack / client bug)\n\n---\n\n## API Flow: POST /payments\n\n### Step 0: Precompute\n- request_hash = SHA256(canonical_request)\n- psp_idempotency_key = HMAC-derived (as above)\n\n### Step 1: Atomically create or fetch idempotency row (no check-then-insert)\nUse a single statement to avoid races:\n\n```sql\nINSERT INTO idempotency_keys (\n  merchant_id, endpoint, idem_key, request_hash,\n  status, processing_started_at, updated_at, psp_idempotency_key\n)\nVALUES ($1, $2, $3, $4, 'IN_PROGRESS', NOW(), NOW(), $5)\nON CONFLICT (merchant_id, endpoint, idem_key)\nDO NOTHING\nRETURNING merchant_id, endpoint, idem_key, request_hash, status, processing_started_at,\n          response_code, response_body, psp_idempotency_key;\n```\n\n- If INSERT returned a row: we are the owner for this attempt; continue.\n- If no row returned: SELECT the existing row and proceed based on its state.\n\n### Step 2: Load existing row when INSERT didn\u2019t win\n```sql\nSELECT merchant_id, endpoint, idem_key, request_hash, status, processing_started_at,\n      ",
+            "annotations": []
+          }
+        ]
+      }
+    ],
+    "tools": [],
+    "usage": {
+      "input_tokens": 552,
+      "input_tokens_details": {
+        "cached_tokens": 0
+      },
+      "output_tokens": 800,
+      "output_tokens_details": {
+        "reasoning_tokens": 0
+      },
+      "total_tokens": 1352
+    }
+  },
+  "text": "# Revised Final Design: Idempotent Payment Create\n\n## Goals\n- Exactly-once effect per (merchant_id, endpoint, idem_key) at both:\n  - Our API layer (consistent response replay)\n  - PSP layer (no duplicate charges even if our DB commit fails)\n- Safe under concurrency, crashes, and retries\n- Clear retry semantics for failures\n\n---\n\n## Data Model\n\n### Table: idempotency_keys\n- Purpose: Track request fingerprint + processing state + cached response\n\nColumns (suggested):\n- merchant_id (PK part)\n- endpoint (PK part) (e.g., \"POST /payments\")\n- idem_key (PK part)\n- request_hash (sha256 of canonical request payload + relevant headers)\n- status (enum):\n  - IN_PROGRESS\n  - SUCCEEDED\n  - FAILED_RETRYABLE\n  - FAILED_NONRETRYABLE\n- processing_started_at (timestamp)\n- updated_at (timestamp)\n- psp_idempotency_key (string) (stored for debugging/auditing; derived deterministically)\n- payment_id (nullable) (internal payment record id)\n- response_code (int, nullable)\n- response_body (jsonb, nullable)\n- error_code (string, nullable)\n- error_message (string, nullable)\n\nIndexes/constraints:\n- Primary key: (merchant_id, endpoint, idem_key)\n- Optional index for stuck scans: (status, processing_started_at)\n\n### Table: payments\n- Purpose: Business record of the payment attempt/result\n- Contains: merchant_id, amount, currency, customer refs, psp_charge_id, status, etc.\n- Unique constraint recommended: (merchant_id, psp_charge_id) to prevent double-ingest\n\n---\n\n## Deterministic PSP Idempotency Key (Critical)\nDerive before any DB write so PSP dedup works even if our DB transaction fails:\n\n- psp_idempotency_key = base64url(HMAC_SHA256(psp_secret, merchant_id + \"|\" + endpoint + \"|\" + idem_key))\n\nNotes:\n- Use a PSP-specific secret (rotateable).\n- Keep length within PSP limits (truncate safely if needed, e.g., first 32 chars of hex digest).\n\n---\n\n## Request Fingerprinting\n- Compute request_hash from a canonical representation of the request:\n  - Include all fields that affect the charge (amount, currency, payment_method token, capture flag, etc.)\n  - Exclude non-semantic fields (timestamps, request_id)\n- Store request_hash in idempotency_keys and enforce:\n  - Same idem_key must match same request_hash\n  - Mismatch => 409 Conflict (idempotency key reuse attack / client bug)\n\n---\n\n## API Flow: POST /payments\n\n### Step 0: Precompute\n- request_hash = SHA256(canonical_request)\n- psp_idempotency_key = HMAC-derived (as above)\n\n### Step 1: Atomically create or fetch idempotency row (no check-then-insert)\nUse a single statement to avoid races:\n\n```sql\nINSERT INTO idempotency_keys (\n  merchant_id, endpoint, idem_key, request_hash,\n  status, processing_started_at, updated_at, psp_idempotency_key\n)\nVALUES ($1, $2, $3, $4, 'IN_PROGRESS', NOW(), NOW(), $5)\nON CONFLICT (merchant_id, endpoint, idem_key)\nDO NOTHING\nRETURNING merchant_id, endpoint, idem_key, request_hash, status, processing_started_at,\n          response_code, response_body, psp_idempotency_key;\n```\n\n- If INSERT returned a row: we are the owner for this attempt; continue.\n- If no row returned: SELECT the existing row and proceed based on its state.\n\n### Step 2: Load existing row when INSERT didn\u2019t win\n```sql\nSELECT merchant_id, endpoint, idem_key, request_hash, status, processing_started_at,",
+  "metadata": {
+    "task": "idempotency",
+    "stage": "openai_revision",
+    "stream_fallback": true
+  }
+}
